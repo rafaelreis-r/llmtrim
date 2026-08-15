@@ -19,7 +19,7 @@
   <sub>
     Using <b>Claude Code</b>? One install also gets you a live <a href="#claude-code">status line</a>,
     a <a href="#claude-code">cold-cache guard</a>, cheaper <a href="#claude-code"><code>/compact</code></a>,
-    and <a href="#claude-code"><code>/sub</code></a> to serve it from a Codex / Kimi / SuperGrok plan.
+    and <a href="#claude-code"><code>/sub</code></a> to serve it from a Codex / Kimi / SuperGrok / MiniMax plan.
   </sub>
 </p>
 
@@ -249,7 +249,7 @@ When `~/.claude` exists, `setup`, `update`, and `ensure` wire these. No separate
 | Status line | Model, context gauge, trim %, rate limits, cache warm/cold |
 | Guard | Blocks one turn if a cold-cache resume would rewrite a huge context (and bill for it) |
 | `/compact` models | Prefer Haiku → Sonnet before your selected model, but only when the prompt cache is cold |
-| `/sub` | Per-window: `/sub on [optional:codex\|kimi\|grok]` · `/sub off` · `/sub status` |
+| `/sub` | Per-window: `/sub on [optional:codex\|kimi\|grok\|minimax]` · `/sub off` · `/sub status` |
 
 ```text
 ◆ Opus→gpt-5.6-terra   ▓▓▓▓▓░░░ 142k   ✂ 6.8%   ◔ 3h·24% · 4d·12%   ♻ 63% cached
@@ -261,7 +261,7 @@ When `~/.claude` exists, `setup`, `update`, and `ensure` wire these. No separate
 Claude Code [custom status line](https://code.claude.com/docs/en/statusline). The arrow is the backend that answered the last turn (not merely what is configured). In `sub` fallback mode it stays off while Anthropic serves and shows up when a chain provider does.
 
 - `✂`: trim for this session (`✂ –` until something is saved)
-- `◔`: rate-limit windows (time left · % used) — Claude.ai when Anthropic is serving; under `/sub` the active plan's windows (Codex today: weekly always, 5h when the plan reports one). Kimi/Grok fill in when their usage APIs are wired
+- `◔`: rate-limit windows (time left · % used) — Claude.ai when Anthropic is serving; under `/sub` the active plan's windows (Codex today: weekly always, 5h when the plan reports one). Kimi/Grok/MiniMax fill in when their usage APIs are wired
 - Context gauge: fill of the serving model's real window (green under 40%, orange 40-65%, red above)
 - `♻`: prompt-cache reuse; becomes `♻ cache cold` after the cache TTL
 
@@ -308,11 +308,11 @@ The redirect only fires once the prompt cache has gone cold. `/compact` re-sends
 <details>
 <summary><b>Subscription reroute (`sub`)</b> (opt-in; may conflict with provider ToS)</summary>
 
-Serve Claude Code from a ChatGPT/Codex, Kimi, or SuperGrok plan instead of Anthropic, or as fallback when Anthropic fails. Login prints a warning; decide for yourself.
+Serve Claude Code from a ChatGPT/Codex, Kimi, SuperGrok, or MiniMax plan instead of Anthropic, or as fallback when Anthropic fails. Login prints a warning; decide for yourself. (MiniMax uses a pasted subscription key rather than OAuth.)
 
 ```bash
-llmtrim sub auth codex login    # or kimi / grok
-llmtrim sub on codex            # or kimi / grok
+llmtrim sub auth codex login    # or kimi / grok / minimax
+llmtrim sub on codex            # or kimi / grok / minimax
 llmtrim sub status
 llmtrim sub mode fallback       # only when Anthropic fails
 llmtrim sub chain codex,kimi,grok
@@ -337,7 +337,7 @@ agent files and records an opt-out so `ensure` leaves them removed.
 This window only (installed with ensure; includes subagents; survives `/clear`):
 
 ```text
-/sub on [optional:codex|kimi|grok]   # bare /sub on = last window provider or global sub
+/sub on [optional:codex|kimi|grok|minimax]   # bare /sub on = last window provider or global sub
 /sub off
 /sub status
 ```
@@ -348,7 +348,7 @@ Tokens: `~/.llmtrim/<provider>/auth.json` (mode 0600). Env: `LLMTRIM_SUB`, `LLMT
 default llmtrim writes a dummy `ANTHROPIC_AUTH_TOKEN` into `~/.claude/settings.json` (same
 idea as [claude-code-proxy](https://github.com/raine/claude-code-proxy)'s
 `ANTHROPIC_AUTH_TOKEN=unused`) so Claude Code does not need a live Anthropic OAuth session.
-The MITM strips that dummy token and injects the real Grok/Codex/Kimi credential; non-messages
+The MITM strips that dummy token and injects the real Grok/Codex/Kimi/MiniMax credential; non-messages
 Anthropic probes are answered locally so they never return `401 Invalid bearer token`.
 
 Claude Code treats any API-key auth as overriding claude.ai login, so **claude.ai connectors
