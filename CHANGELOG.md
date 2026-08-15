@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **MiniMax subscription reroute (`sub = "minimax"`).** Route Claude Code through a MiniMax
+  Token Plan (coding subscription) using MiniMax's Anthropic-native endpoint
+  (`api.minimax.io/anthropic/v1/messages`). Unlike the translating providers, this is a
+  near-identity passthrough: `thinking` and `cache_control` are preserved, so prompt caching
+  survives the reroute. Sole flagship model `MiniMax-M3` (1M context). Auth is a static
+  subscription key: `llmtrim sub auth minimax login` (or `LLMTRIM_MINIMAX_KEY`), stored at
+  `~/.llmtrim/minimax/auth.json`. Enable with `llmtrim sub on minimax` or `/sub on minimax`.
+
 ### Changed
 
 - **Grok flagship is `grok-4.6`.** Default Grok tier preset maps Opus/Sonnet/Fable to

@@ -315,9 +315,10 @@ fn ledger_snapshot(cc: &CcInput) -> Led {
         // Truth: the backend that answered the last turn, and the model recorded on it.
         ArrowSource::Served { provider, model } => {
             let window = model.as_deref().and_then(upstream_window);
-            // Kimi collapses every tier to one internal wire id, which tells the user nothing
-            // the provider shortname doesn't — so the arrow keeps the shortname there.
-            let shown = model.filter(|_| provider != "kimi");
+            // Single-model providers (Kimi, MiniMax) collapse every tier to one wire id, which
+            // tells the user nothing the provider shortname doesn't — keep the shortname there.
+            // Mirrors reroute_resolved_model's omission so served and predicted arrows match.
+            let shown = model.filter(|_| provider != "kimi" && provider != "minimax");
             (Some(provider), window, shown)
         }
         // Prediction (always mode, no turn yet / policy switch): resolve from *this* provider's
@@ -578,6 +579,7 @@ fn reroute_real_window(
         "codex" => SubProvider::Codex,
         "kimi" => SubProvider::Kimi,
         "grok" => SubProvider::Grok,
+        "minimax" => SubProvider::Minimax,
         _ => return None,
     };
     upstream_window(&crate::reroute::resolve_model(sp, incoming_model_id, tiers))
@@ -589,6 +591,9 @@ fn reroute_real_window(
 fn upstream_window(model: &str) -> Option<i64> {
     let lookup = if model == crate::reroute::KIMI_MODEL {
         "moonshotai/kimi-k2"
+    } else if model == crate::reroute::MINIMAX_MODEL {
+        // Internal wire id -> models.dev key for the context-window lookup.
+        "minimax/minimax-m3"
     } else {
         model
     };
@@ -705,6 +710,7 @@ fn model_segment(cc: &CcInput, led: &Led, color: bool) -> String {
         let code = match p.as_str() {
             "kimi" => VIOLET,
             "grok" => YELLOW,
+            "minimax" => ORANGE,
             _ => CYAN,
         };
         let tail = led.resolved_model.clone().unwrap_or_else(|| p.clone());

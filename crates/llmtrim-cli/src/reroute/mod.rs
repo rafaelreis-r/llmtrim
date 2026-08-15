@@ -19,6 +19,7 @@ pub mod context_limit;
 pub mod continuation;
 pub mod grok;
 pub mod kimi;
+pub mod minimax;
 pub mod quota;
 pub mod read_rewrite;
 pub mod route;
@@ -148,6 +149,12 @@ fn build_upstream_with_model(
             let h = grok::request_headers(&token.access, token.account_id.as_deref(), session_id);
             (grok::HOST, grok::PATH, serde_json::to_vec(&b)?, h)
         }
+        SubProvider::Minimax => {
+            let b = minimax::build_request_body(anthropic_body, &model, session_id)?;
+            let h =
+                minimax::request_headers(&token.access, token.account_id.as_deref(), session_id);
+            (minimax::HOST, minimax::PATH, serde_json::to_vec(&b)?, h)
+        }
     };
     Ok(UpstreamRewrite {
         host: host.to_string(),
@@ -166,6 +173,7 @@ pub enum StreamReducer {
     Codex(codex::Reducer),
     Kimi(kimi::Reducer),
     Grok(grok::Reducer),
+    Minimax(minimax::Reducer),
 }
 
 impl StreamReducer {
@@ -174,6 +182,7 @@ impl StreamReducer {
             SubProvider::Codex => StreamReducer::Codex(codex::Reducer::new(model)),
             SubProvider::Kimi => StreamReducer::Kimi(kimi::Reducer::new(model)),
             SubProvider::Grok => StreamReducer::Grok(grok::Reducer::new(model)),
+            SubProvider::Minimax => StreamReducer::Minimax(minimax::Reducer::new(model)),
         }
     }
 
@@ -182,6 +191,7 @@ impl StreamReducer {
             StreamReducer::Codex(r) => r.push(chunk),
             StreamReducer::Kimi(r) => r.push(chunk),
             StreamReducer::Grok(r) => r.push(chunk),
+            StreamReducer::Minimax(r) => r.push(chunk),
         }
     }
 
@@ -190,6 +200,7 @@ impl StreamReducer {
             StreamReducer::Codex(r) => r.finish(),
             StreamReducer::Kimi(r) => r.finish(),
             StreamReducer::Grok(r) => r.finish(),
+            StreamReducer::Minimax(r) => r.finish(),
         }
     }
 
@@ -199,7 +210,7 @@ impl StreamReducer {
     pub fn take_codex_output_items(&mut self) -> Vec<Value> {
         match self {
             StreamReducer::Codex(r) => r.take_output_items(),
-            StreamReducer::Kimi(_) | StreamReducer::Grok(_) => vec![],
+            StreamReducer::Kimi(_) | StreamReducer::Grok(_) | StreamReducer::Minimax(_) => vec![],
         }
     }
 }
@@ -263,6 +274,7 @@ pub enum SubProvider {
     Codex,
     Kimi,
     Grok,
+    Minimax,
 }
 
 impl SubProvider {
@@ -273,6 +285,7 @@ impl SubProvider {
             "codex" | "chatgpt" | "openai" => Some(SubProvider::Codex),
             "kimi" | "moonshot" => Some(SubProvider::Kimi),
             "grok" | "xai" | "x-ai" => Some(SubProvider::Grok),
+            "minimax" | "mm" => Some(SubProvider::Minimax),
             _ => None,
         }
     }
@@ -282,6 +295,7 @@ impl SubProvider {
             SubProvider::Codex => "codex",
             SubProvider::Kimi => "kimi",
             SubProvider::Grok => "grok",
+            SubProvider::Minimax => "minimax",
         }
     }
 }
@@ -356,6 +370,9 @@ pub fn default_grok_tier_model(tier: Tier) -> &'static str {
 /// Kimi exposes a single wire model; every tier and alias collapses to it.
 pub const KIMI_MODEL: &str = "kimi-for-coding";
 
+/// MiniMax's sole flagship (Anthropic-native Token Plan endpoint); every tier collapses to it.
+pub const MINIMAX_MODEL: &str = "MiniMax-M3";
+
 /// Grok models the CLI subscription endpoint accepts.
 pub const GROK_MODELS: [&str; 2] = ["grok-4.6", "grok-composer-2.5-fast"];
 
@@ -382,6 +399,9 @@ pub fn resolve_model(
     if provider == SubProvider::Kimi {
         return KIMI_MODEL.to_string();
     }
+    if provider == SubProvider::Minimax {
+        return MINIMAX_MODEL.to_string();
+    }
     let key = base.to_ascii_lowercase();
     // 1. Exact-id override (only if it is a model this provider can actually serve — a window
     //    `/sub on grok` with global `sub = codex` must not apply `opus = "gpt-5.6-terra"`).
@@ -401,6 +421,7 @@ pub fn resolve_model(
             SubProvider::Codex => default_codex_tier_model(tier).to_string(),
             SubProvider::Grok => default_grok_tier_model(tier).to_string(),
             SubProvider::Kimi => KIMI_MODEL.to_string(),
+            SubProvider::Minimax => MINIMAX_MODEL.to_string(),
         };
     }
     // 3. Not a Claude tier: pass through known provider ids; otherwise fall back to sonnet.
@@ -418,6 +439,7 @@ pub fn resolve_model(
             .cloned()
             .unwrap_or_else(|| default_grok_tier_model(Tier::Sonnet).to_string()),
         SubProvider::Kimi => KIMI_MODEL.to_string(),
+        SubProvider::Minimax => MINIMAX_MODEL.to_string(),
     }
 }
 
@@ -428,6 +450,9 @@ fn model_ok_for(provider: SubProvider, model: &str) -> bool {
         SubProvider::Codex => is_codex_model(model),
         SubProvider::Grok => is_grok_model(model),
         SubProvider::Kimi => model == KIMI_MODEL || model.starts_with("kimi"),
+        SubProvider::Minimax => {
+            model == MINIMAX_MODEL || model.starts_with("MiniMax") || model.starts_with("minimax")
+        }
     }
 }
 
@@ -587,6 +612,33 @@ mod tests {
             KIMI_MODEL
         );
         assert_eq!(resolve_model(SubProvider::Kimi, "gpt-5.5", &ov), KIMI_MODEL);
+    }
+
+    #[test]
+    fn minimax_collapses_every_tier() {
+        let ov = BTreeMap::new();
+        assert_eq!(
+            resolve_model(SubProvider::Minimax, "claude-opus-4-8", &ov),
+            MINIMAX_MODEL
+        );
+        assert_eq!(
+            resolve_model(SubProvider::Minimax, "gpt-5.5", &ov),
+            MINIMAX_MODEL
+        );
+        // Even a tier override can't swap the sole model (foreign id rejected).
+        let mut ov2 = BTreeMap::new();
+        ov2.insert("opus".to_string(), "gpt-5.6-terra".to_string());
+        assert_eq!(
+            resolve_model(SubProvider::Minimax, "claude-opus-4-8", &ov2),
+            MINIMAX_MODEL
+        );
+    }
+
+    #[test]
+    fn parse_accepts_minimax_aliases() {
+        assert_eq!(SubProvider::parse("minimax"), Some(SubProvider::Minimax));
+        assert_eq!(SubProvider::parse("mm"), Some(SubProvider::Minimax));
+        assert_eq!(SubProvider::as_str(SubProvider::Minimax), "minimax");
     }
 
     #[test]

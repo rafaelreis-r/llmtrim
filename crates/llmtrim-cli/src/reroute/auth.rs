@@ -11,7 +11,7 @@
 //! guards each provider with a process-wide `Mutex` and re-checks expiry after taking the lock,
 //! so only one caller ever fires a refresh.
 //!
-//! **Terms of service.** Driving a ChatGPT/Kimi/Grok subscription through a non-official client
+//! **Terms of service.** Driving a ChatGPT/Kimi/Grok/MiniMax subscription through a non-official client
 //! violates the provider ToS and can get the account restricted. The login flows print this
 //! warning before starting; use at your own risk.
 //!
@@ -96,6 +96,16 @@ pub fn get_token(provider: SubProvider) -> Result<TokenSet> {
                 account_id: None,
             })
         }
+        SubProvider::Minimax => {
+            // MiniMax Token Plan uses a static subscription key (`sk-cp-...`): no refresh, no
+            // expiry, no account id — just hand the stored key back as the bearer token.
+            let stored = read_minimax()
+                .context("no MiniMax credentials — run `llmtrim sub auth minimax login` first")?;
+            Ok(TokenSet {
+                access: stored.key,
+                account_id: None,
+            })
+        }
     }
 }
 
@@ -128,7 +138,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 const FLOW_TIMEOUT: Duration = Duration::from_secs(300);
 
 const TOS_WARNING: &str = "\
-WARNING: Using a ChatGPT/Kimi/Grok subscription through a non-official client violates the
+WARNING: Using a ChatGPT/Kimi/Grok/MiniMax subscription through a non-official client violates the
 provider's Terms of Service and can get your account restricted or banned. This is
 opt-in and unsupported. Proceed at your own risk.\n";
 
@@ -176,6 +186,13 @@ struct GrokStored {
     client_id: String,
 }
 
+/// MiniMax Token Plan credential: a static subscription key (`sk-cp-...`). No refresh token or
+/// expiry — the key is used verbatim as the `Authorization: Bearer` value.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MinimaxStored {
+    key: String,
+}
+
 // ---------------------------------------------------------------------------
 // Wire response shapes
 // ---------------------------------------------------------------------------
@@ -200,12 +217,14 @@ struct TokenResponse {
 static CODEX_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 static KIMI_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 static GROK_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+static MINIMAX_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
 fn provider_lock(provider: SubProvider) -> &'static Mutex<()> {
     match provider {
         SubProvider::Codex => &CODEX_LOCK,
         SubProvider::Kimi => &KIMI_LOCK,
         SubProvider::Grok => &GROK_LOCK,
+        SubProvider::Minimax => &MINIMAX_LOCK,
     }
 }
 
@@ -335,6 +354,10 @@ fn grok_dir() -> Result<PathBuf> {
     Ok(home_dir()?.join("grok"))
 }
 
+fn minimax_dir() -> Result<PathBuf> {
+    Ok(home_dir()?.join("minimax"))
+}
+
 fn codex_auth_path() -> Result<PathBuf> {
     Ok(codex_dir()?.join("auth.json"))
 }
@@ -345,6 +368,10 @@ fn kimi_auth_path() -> Result<PathBuf> {
 
 fn grok_auth_path() -> Result<PathBuf> {
     Ok(grok_dir()?.join("auth.json"))
+}
+
+fn minimax_auth_path() -> Result<PathBuf> {
+    Ok(minimax_dir()?.join("auth.json"))
 }
 
 /// Create `dir` (recursively) and, on unix, tighten it to `0700`.
@@ -430,6 +457,19 @@ fn read_grok() -> Result<GrokStored> {
 fn write_grok(auth: &GrokStored) -> Result<()> {
     let path = grok_auth_path()?;
     let json = serde_json::to_string_pretty(auth).context("failed to serialize Grok auth")?;
+    write_atomic(&path, &json)
+}
+
+fn read_minimax() -> Result<MinimaxStored> {
+    let path = minimax_auth_path()?;
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    serde_json::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))
+}
+
+fn write_minimax(auth: &MinimaxStored) -> Result<()> {
+    let path = minimax_auth_path()?;
+    let json = serde_json::to_string_pretty(auth).context("failed to serialize MiniMax auth")?;
     write_atomic(&path, &json)
 }
 
@@ -844,6 +884,8 @@ pub fn auth_status_json(provider: super::SubProvider) -> serde_json::Value {
         SubProvider::Codex => read_codex().ok().map(|s| (s.expires, s.account_id)),
         SubProvider::Kimi => read_kimi().ok().map(|s| (s.expires, None)),
         SubProvider::Grok => read_grok().ok().map(|s| (s.expires, None)),
+        // A static key never expires; report 0 (no expiry) when present.
+        SubProvider::Minimax => read_minimax().ok().map(|_s| (0u64, None)),
     };
     match stored {
         Some((expires, account_id)) => serde_json::json!({
@@ -858,6 +900,97 @@ pub fn auth_status_json(provider: super::SubProvider) -> serde_json::Value {
 pub fn codex_logout() -> Result<()> {
     delete_if_exists(&codex_auth_path()?)?;
     println!("Codex credentials deleted.");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// MiniMax — static subscription key (no OAuth)
+// ---------------------------------------------------------------------------
+
+/// Read a single line from stdin WITHOUT echoing it to the terminal, so a pasted secret never
+/// lands in terminal scrollback / tmux logs. Falls back to a plain read when stdin is not a TTY
+/// (piped / redirected input, where echo is not a concern) or on non-unix platforms. The caller
+/// trims the result.
+fn read_secret_line() -> Result<String> {
+    use std::io::BufRead;
+
+    let stdin = std::io::stdin();
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        let fd = stdin.as_fd();
+        if rustix::termios::isatty(fd) {
+            let orig = rustix::termios::tcgetattr(fd).context("read terminal attributes")?;
+            let mut quiet = orig.clone();
+            quiet.local_modes.remove(rustix::termios::LocalModes::ECHO);
+            rustix::termios::tcsetattr(fd, rustix::termios::OptionalActions::Flush, &quiet)
+                .context("disable terminal echo")?;
+            let mut line = String::new();
+            let read = stdin.lock().read_line(&mut line);
+            // Always restore the original terminal state, even if the read failed.
+            let _ = rustix::termios::tcsetattr(fd, rustix::termios::OptionalActions::Flush, &orig);
+            println!(); // the user's Enter was not echoed — move to a fresh line
+            read.context("failed to read from stdin")?;
+            return Ok(line);
+        }
+    }
+
+    let mut line = String::new();
+    stdin
+        .lock()
+        .read_line(&mut line)
+        .context("failed to read from stdin")?;
+    Ok(line)
+}
+
+/// Store a MiniMax Token Plan subscription key. Prompts on stdin without echo (or reads the
+/// `LLMTRIM_MINIMAX_KEY` env var, for non-interactive setup). No network round-trip.
+pub fn minimax_login() -> Result<()> {
+    print!("{TOS_WARNING}");
+
+    let key = match std::env::var("LLMTRIM_MINIMAX_KEY") {
+        Ok(k) if !k.trim().is_empty() => k.trim().to_string(),
+        _ => {
+            println!(
+                "Paste your MiniMax Token Plan subscription key (starts with `sk-cp-`).\n\
+                 Get one at https://platform.minimax.io/user-center/payment/token-plan\n"
+            );
+            print!("Key (hidden): ");
+            std::io::stdout().flush().ok();
+            read_secret_line()
+                .context("failed to read MiniMax key from stdin")?
+                .trim()
+                .to_string()
+        }
+    };
+
+    if key.is_empty() {
+        bail!("no key entered");
+    }
+    if !key.starts_with("sk-") {
+        eprintln!(
+            "warning: MiniMax subscription keys usually start with `sk-cp-`; storing the value anyway."
+        );
+    }
+
+    write_minimax(&MinimaxStored { key })?;
+    println!(
+        "MiniMax credentials saved to {}.",
+        minimax_auth_path()?.display()
+    );
+    Ok(())
+}
+
+pub fn minimax_status() -> Result<()> {
+    read_minimax().context("no MiniMax credentials stored")?;
+    println!("MiniMax: logged in (static subscription key, no expiry)");
+    Ok(())
+}
+
+pub fn minimax_logout() -> Result<()> {
+    delete_if_exists(&minimax_auth_path()?)?;
+    println!("MiniMax credentials deleted.");
     Ok(())
 }
 

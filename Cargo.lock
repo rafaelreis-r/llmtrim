@@ -3179,6 +3179,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rmcp",
+ "rustix",
  "schannel",
  "schemars 1.2.2",
  "serde",

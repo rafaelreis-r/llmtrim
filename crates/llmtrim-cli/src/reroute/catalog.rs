@@ -8,7 +8,7 @@
 use once_cell::sync::Lazy;
 use serde_json::Value;
 
-use crate::reroute::{CODEX_MODELS, GROK_MODELS, KIMI_MODEL, SubProvider};
+use crate::reroute::{CODEX_MODELS, GROK_MODELS, KIMI_MODEL, MINIMAX_MODEL, SubProvider};
 
 /// The models.dev pricing snapshot, embedded at build time. Ids are provider-prefixed, e.g.
 /// `"openai/gpt-5.5"` or `"moonshotai/kimi-k2.7-code"`.
@@ -41,6 +41,9 @@ pub fn models_for(provider: SubProvider) -> Vec<CatalogEntry> {
             .iter()
             .map(|id| entry_for(id, &["x-ai/", "xai/"]))
             .collect(),
+        SubProvider::Minimax => {
+            vec![entry_for(MINIMAX_MODEL, &["minimax/"])]
+        }
     }
 }
 
@@ -117,6 +120,13 @@ mod tests {
         let entries = models_for(SubProvider::Kimi);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, KIMI_MODEL);
+    }
+
+    #[test]
+    fn minimax_returns_single_entry() {
+        let entries = models_for(SubProvider::Minimax);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, MINIMAX_MODEL);
     }
 
     #[test]

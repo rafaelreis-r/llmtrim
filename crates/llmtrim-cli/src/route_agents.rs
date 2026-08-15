@@ -84,6 +84,11 @@ fn definitions() -> Vec<Agent> {
             description: "Use when the user asks to delegate work to Kimi, Moonshot, or a Kimi subagent.".into(),
             route: "kimi".into(),
         },
+        Agent {
+            name: "llmtrim-minimax".into(),
+            description: "Use when the user asks to delegate work to MiniMax or a MiniMax subagent.".into(),
+            route: "minimax".into(),
+        },
     ];
     for model in CODEX_MODELS {
         agents.push(Agent {
@@ -310,6 +315,24 @@ mod tests {
             !agents
                 .iter()
                 .any(|agent| agent.route == format!("kimi/{}", crate::reroute::KIMI_MODEL))
+        );
+    }
+
+    #[test]
+    fn sole_minimax_model_is_a_single_provider_agent() {
+        let agents = definitions();
+        assert_eq!(
+            agents
+                .iter()
+                .filter(|agent| agent.route == "minimax")
+                .count(),
+            1
+        );
+        // Single-model provider: no per-model `minimax/<id>` agent.
+        assert!(
+            !agents
+                .iter()
+                .any(|agent| agent.route.starts_with("minimax/"))
         );
     }
 }

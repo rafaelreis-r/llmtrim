@@ -5405,7 +5405,7 @@ mod imp {
                     && let Some(r) = raw
                 {
                     eprintln!(
-                        "llmtrim: unknown sub provider '{r}' — reroute disabled (expected codex|kimi|grok)"
+                        "llmtrim: unknown sub provider '{r}' — reroute disabled (expected codex|kimi|grok|minimax)"
                     );
                 }
                 parsed
@@ -5420,7 +5420,7 @@ mod imp {
                             // Silently dropping it would leave a typo'd chain quietly shorter than
                             // the user configured — and the fallback they think they have missing.
                             eprintln!(
-                                "llmtrim: unknown provider '{p}' in the sub fallback chain — ignored (expected codex|kimi|grok)"
+                                "llmtrim: unknown provider '{p}' in the sub fallback chain — ignored (expected codex|kimi|grok|minimax)"
                             );
                         }
                         parsed

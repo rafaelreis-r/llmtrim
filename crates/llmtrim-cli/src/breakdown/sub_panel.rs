@@ -17,7 +17,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, Padding, Paragraph, Row
 use super::palette;
 use crate::reroute::catalog::{self, CatalogEntry};
 use crate::reroute::{
-    KIMI_MODEL, SubProvider, Tier, default_codex_tier_model, default_grok_tier_model,
+    KIMI_MODEL, MINIMAX_MODEL, SubProvider, Tier, default_codex_tier_model, default_grok_tier_model,
 };
 
 /// One selectable routing policy. Provider and mode are packaged so the user never has to
@@ -28,16 +28,18 @@ pub enum RoutingPreset {
     AlwaysCodex,
     AlwaysKimi,
     AlwaysGrok,
+    AlwaysMinimax,
     /// Anthropic first; on failure, try the saved chain (or the last/active provider).
     Fallback,
 }
 
 impl RoutingPreset {
-    pub const ALL: [RoutingPreset; 5] = [
+    pub const ALL: [RoutingPreset; 6] = [
         RoutingPreset::Off,
         RoutingPreset::AlwaysCodex,
         RoutingPreset::AlwaysKimi,
         RoutingPreset::AlwaysGrok,
+        RoutingPreset::AlwaysMinimax,
         RoutingPreset::Fallback,
     ];
 
@@ -47,6 +49,7 @@ impl RoutingPreset {
             RoutingPreset::AlwaysCodex => "Always → Codex",
             RoutingPreset::AlwaysKimi => "Always → Kimi",
             RoutingPreset::AlwaysGrok => "Always → Grok",
+            RoutingPreset::AlwaysMinimax => "Always → MiniMax",
             RoutingPreset::Fallback => "Fallback (Anthropic first)",
         }
     }
@@ -57,6 +60,7 @@ impl RoutingPreset {
             RoutingPreset::AlwaysCodex => "always/codex",
             RoutingPreset::AlwaysKimi => "always/kimi",
             RoutingPreset::AlwaysGrok => "always/grok",
+            RoutingPreset::AlwaysMinimax => "always/minimax",
             RoutingPreset::Fallback => "fallback",
         }
     }
@@ -66,6 +70,7 @@ impl RoutingPreset {
             RoutingPreset::AlwaysCodex => Some(SubProvider::Codex),
             RoutingPreset::AlwaysKimi => Some(SubProvider::Kimi),
             RoutingPreset::AlwaysGrok => Some(SubProvider::Grok),
+            RoutingPreset::AlwaysMinimax => Some(SubProvider::Minimax),
             RoutingPreset::Off | RoutingPreset::Fallback => None,
         }
     }
@@ -86,8 +91,8 @@ pub struct SubPanel {
     selected: RoutingPreset,
     /// What is currently on disk / last applied.
     applied: RoutingPreset,
-    /// Auth flags per provider (Codex, Kimi, Grok) — refreshed on enter/apply.
-    auth: [bool; 3],
+    /// Auth flags per provider (Codex, Kimi, Grok, MiniMax) — refreshed on enter/apply.
+    auth: [bool; 4],
     /// Map editor: provider whose tiers we show (always the active always-provider, or
     /// the last re-enable target when in fallback/off).
     map_provider: SubProvider,
@@ -156,6 +161,7 @@ impl SubPanel {
             "codex" => RoutingPreset::AlwaysCodex,
             "kimi" => RoutingPreset::AlwaysKimi,
             "grok" => RoutingPreset::AlwaysGrok,
+            "minimax" => RoutingPreset::AlwaysMinimax,
             _ => RoutingPreset::Off,
         }
     }
@@ -166,6 +172,7 @@ impl SubPanel {
             SubProvider::Codex => RoutingPreset::AlwaysCodex,
             SubProvider::Kimi => RoutingPreset::AlwaysKimi,
             SubProvider::Grok => RoutingPreset::AlwaysGrok,
+            SubProvider::Minimax => RoutingPreset::AlwaysMinimax,
         };
         self.map_provider = provider;
         self.reload_map();
@@ -182,7 +189,7 @@ impl SubPanel {
         self.focus = Focus::Presets;
         self.applied = RoutingPreset::AlwaysCodex;
         self.selected = RoutingPreset::AlwaysCodex;
-        self.auth = [true, false, true]; // codex ✓ · kimi · · grok ✓
+        self.auth = [true, false, true, false]; // codex ✓ · kimi · · grok ✓ · minimax ·
         self.map_provider = SubProvider::Codex;
         self.reload_map();
         self.map_dirty = false;
@@ -201,11 +208,12 @@ impl SubPanel {
             .unwrap_or(SubProvider::Codex)
     }
 
-    fn read_auth() -> [bool; 3] {
+    fn read_auth() -> [bool; 4] {
         [
             auth_ok(SubProvider::Codex),
             auth_ok(SubProvider::Kimi),
             auth_ok(SubProvider::Grok),
+            auth_ok(SubProvider::Minimax),
         ]
     }
 
@@ -215,6 +223,7 @@ impl SubPanel {
         let in_catalog = |id: &str| self.catalog.iter().any(|e| e.id == id);
         self.chosen = self.tiers.map(|t| match self.map_provider {
             SubProvider::Kimi => KIMI_MODEL.to_string(),
+            SubProvider::Minimax => MINIMAX_MODEL.to_string(),
             SubProvider::Codex => overrides
                 .get(t.as_str())
                 .filter(|m| in_catalog(m) || m.starts_with("gpt-"))
@@ -302,7 +311,10 @@ impl SubPanel {
                         .into(),
                 )
             }
-            RoutingPreset::AlwaysCodex | RoutingPreset::AlwaysKimi | RoutingPreset::AlwaysGrok => {
+            RoutingPreset::AlwaysCodex
+            | RoutingPreset::AlwaysKimi
+            | RoutingPreset::AlwaysGrok
+            | RoutingPreset::AlwaysMinimax => {
                 let p = preset.always_provider().expect("always_* has provider");
                 // Mode first so a prior fallback config doesn't leave always-intent half-applied.
                 llmtrim_core::config::write_sub_mode(false)?;
@@ -374,8 +386,10 @@ impl SubPanel {
     }
 
     fn cycle_model(&mut self, dir: i32) {
-        if self.map_provider == SubProvider::Kimi || self.catalog.is_empty() {
-            self.status = "Kimi has a single model; nothing to change.".into();
+        if matches!(self.map_provider, SubProvider::Kimi | SubProvider::Minimax)
+            || self.catalog.is_empty()
+        {
+            self.status = "This provider has a single model; nothing to change.".into();
             return;
         }
         let cur = &self.chosen[self.tier_row];
@@ -498,6 +512,7 @@ impl SubPanel {
             (SubProvider::Codex, self.auth[0]),
             (SubProvider::Kimi, self.auth[1]),
             (SubProvider::Grok, self.auth[2]),
+            (SubProvider::Minimax, self.auth[3]),
         ];
         let mut auth_spans = vec![Span::styled(
             "Auth     ",
@@ -522,7 +537,10 @@ impl SubPanel {
         // Mode side-effect hint
         let hint = match self.selected {
             RoutingPreset::Off => "Claude uses Anthropic only (compression still on).",
-            RoutingPreset::AlwaysCodex | RoutingPreset::AlwaysKimi | RoutingPreset::AlwaysGrok => {
+            RoutingPreset::AlwaysCodex
+            | RoutingPreset::AlwaysKimi
+            | RoutingPreset::AlwaysGrok
+            | RoutingPreset::AlwaysMinimax => {
                 "Always-on: dummy Anthropic token by default (connectors off). Restart Claude Code after apply."
             }
             RoutingPreset::Fallback => {
@@ -689,6 +707,11 @@ fn default_tier_map(p: SubProvider) -> BTreeMap<String, String> {
         SubProvider::Kimi => {
             for t in Tier::ALL {
                 map.insert(t.as_str().to_string(), KIMI_MODEL.to_string());
+            }
+        }
+        SubProvider::Minimax => {
+            for t in Tier::ALL {
+                map.insert(t.as_str().to_string(), MINIMAX_MODEL.to_string());
             }
         }
     }

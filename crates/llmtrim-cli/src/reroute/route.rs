@@ -102,7 +102,7 @@ fn parse_marker(text: &str) -> Result<RequestRoute> {
         .filter(|p| p.as_str() == route.split('/').next().unwrap())
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "llmtrim: route marker provider must be canonical (codex, kimi, or grok)"
+                "llmtrim: route marker provider must be canonical (codex, kimi, grok, or minimax)"
             )
         })?;
     let model = pieces
@@ -137,19 +137,27 @@ pub fn resolve_explicit_model(provider: SubProvider, value: &str) -> Result<Stri
             "kimi" | "k2" | "kimik2" | "kimiforcoding" => super::KIMI_MODEL,
             _ => value,
         },
+        SubProvider::Minimax => match normalized.as_str() {
+            "minimax" | "m3" | "minimaxm3" => super::MINIMAX_MODEL,
+            _ => value,
+        },
     };
     let accepted = match provider {
         SubProvider::Codex => super::CODEX_MODELS.contains(&model),
         SubProvider::Grok => super::GROK_MODELS.contains(&model),
         SubProvider::Kimi => model == super::KIMI_MODEL,
+        SubProvider::Minimax => model == super::MINIMAX_MODEL,
     };
     if accepted {
-        return Ok(model.to_ascii_lowercase());
+        // Preserve provider-canonical casing: MiniMax-M3 is case-sensitive. Existing providers use
+        // all-lowercase ids, so this is a no-op for them.
+        return Ok(model.to_string());
     }
     let supported = match provider {
         SubProvider::Codex => super::CODEX_MODELS.join(", "),
         SubProvider::Grok => super::GROK_MODELS.join(", "),
         SubProvider::Kimi => super::KIMI_MODEL.to_string(),
+        SubProvider::Minimax => super::MINIMAX_MODEL.to_string(),
     };
     bail!(
         "llmtrim: unknown {provider} route model `{value}`; supported models: {supported}",
@@ -239,5 +247,17 @@ mod tests {
             );
         }
         assert!(resolve_explicit_model(SubProvider::Codex, "unknown").is_err());
+    }
+
+    #[test]
+    fn resolves_minimax_alias_preserving_case() {
+        // Case-sensitive wire id must survive: not lowercased to "minimax-m3".
+        for name in ["minimax", "m3", "MiniMax-M3", "minimax-m3"] {
+            assert_eq!(
+                resolve_explicit_model(SubProvider::Minimax, name).unwrap(),
+                crate::reroute::MINIMAX_MODEL
+            );
+        }
+        assert!(resolve_explicit_model(SubProvider::Minimax, "gpt-5.5").is_err());
     }
 }

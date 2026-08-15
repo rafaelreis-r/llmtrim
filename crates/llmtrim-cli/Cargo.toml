@@ -49,6 +49,9 @@ dotenvy = "0.15.7"
 once_cell.workspace = true
 owo-colors = "4.3.0"
 regex.workspace = true
+# No-echo terminal read for `sub auth minimax login` (paste-a-key flow). Already in the tree
+# transitively; the `termios` feature gates the echo toggle. Safe API, no new external crate.
+rustix = { version = "1", features = ["termios"] }
 serde.workspace = true
 serde_json.workspace = true
 statrs = "0.18.0"

@@ -61,6 +61,7 @@ impl App {
         let in_catalog = |id: &str| catalog.iter().any(|e| e.id == id);
         let chosen = tiers.map(|t| match provider {
             SubProvider::Kimi => super::KIMI_MODEL.to_string(),
+            SubProvider::Minimax => super::MINIMAX_MODEL.to_string(),
             SubProvider::Codex => overrides
                 .get(t.as_str())
                 .filter(|m| in_catalog(m) || m.starts_with("gpt-"))
@@ -111,8 +112,10 @@ impl App {
 
     /// Cycle the selected tier's model through the catalog (Codex only; Kimi is fixed).
     fn cycle(&mut self, dir: i32) {
-        if self.provider == SubProvider::Kimi || self.catalog.is_empty() {
-            self.status = "Kimi exposes a single model; nothing to change.".into();
+        if matches!(self.provider, SubProvider::Kimi | SubProvider::Minimax)
+            || self.catalog.is_empty()
+        {
+            self.status = "This provider exposes a single model; nothing to change.".into();
             return;
         }
         let cur = &self.chosen[self.selected];
