@@ -53,15 +53,17 @@ struct App {
 impl App {
     fn new(provider: SubProvider) -> Self {
         let tiers = Tier::ALL;
-        let catalog = catalog::models_for(provider);
         // Seed from *this* provider's table — not RuntimeConfig::sub_tiers (active provider only).
         // Global `sub = codex` must not seed `llmtrim sub setup grok` with gpt-5.6-* ids.
         let rc = llmtrim_core::config::RuntimeConfig::get();
         let overrides = llmtrim_core::config::sub_tiers_for(provider.as_str());
+        let catalog = catalog::models_for(provider, &overrides);
         let in_catalog = |id: &str| catalog.iter().any(|e| e.id == id);
         let chosen = tiers.map(|t| match provider {
             SubProvider::Kimi => super::KIMI_MODEL.to_string(),
             SubProvider::Minimax => super::MINIMAX_MODEL.to_string(),
+            // The mapping is the catalog; the config reader pre-filled every tier.
+            SubProvider::Custom => overrides.get(t.as_str()).cloned().unwrap_or_default(),
             SubProvider::Codex => overrides
                 .get(t.as_str())
                 .filter(|m| in_catalog(m) || m.starts_with("gpt-"))
@@ -111,6 +113,10 @@ impl App {
     }
 
     /// Cycle the selected tier's model through the catalog (Codex only; Kimi is fixed).
+    ///
+    /// Custom is not in the fixed-model list: with several tier overrides its catalog has more
+    /// than one entry and cycling is meaningful. With a single sole model the emptiness/length
+    /// check below already makes it a no-op.
     fn cycle(&mut self, dir: i32) {
         if matches!(self.provider, SubProvider::Kimi | SubProvider::Minimax)
             || self.catalog.is_empty()

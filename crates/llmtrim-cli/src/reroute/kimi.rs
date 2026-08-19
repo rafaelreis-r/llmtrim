@@ -62,6 +62,71 @@ pub fn request_headers(
     ]
 }
 
+/// Translate the Anthropic `messages` array (plus `system`) into the chat-completions message
+/// list. Shared by Kimi and by the generic `custom` provider — everything here is plain
+/// OpenAI-compatible shape with no Moonshot specifics.
+pub(crate) fn build_chat_messages(anthropic: &Value) -> Vec<Value> {
+    let mut messages: Vec<Value> = Vec::new();
+
+    // System -> a leading {role:"system"} message (billing-header blocks dropped, joined "\n\n").
+    if let Some(system) = build_system(anthropic.get("system")) {
+        messages.push(json!({"role": "system", "content": system}));
+    }
+
+    if let Some(arr) = anthropic.get("messages").and_then(Value::as_array) {
+        for msg in arr {
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
+            match role {
+                "assistant" => messages.push(build_assistant(msg)),
+                _ => build_user(msg, &mut messages),
+            }
+        }
+    }
+    messages
+}
+
+/// Anthropic `/v1/messages` body -> a plain OpenAI chat-completions request body.
+///
+/// The generic counterpart of [`build_request_body`], for [`crate::reroute::custom`]: it honors
+/// the caller's `model` (Kimi's builder hardcodes its single wire model), keeps the client's
+/// `max_tokens` (Kimi clamps to its own 32k ceiling), and sends none of the Moonshot extensions
+/// (`reasoning_effort`, `thinking`), which a generic endpoint may reject as unknown fields.
+pub(crate) fn build_chat_request_body(
+    anthropic: &Value,
+    model: &str,
+    session_id: Option<&str>,
+) -> Result<Value> {
+    let mut body = json!({
+        "model": model,
+        "messages": build_chat_messages(anthropic),
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    });
+    let obj = body
+        .as_object_mut()
+        .expect("json! literal is always an object");
+
+    if let Some(max_tokens) = anthropic.get("max_tokens").and_then(Value::as_i64) {
+        obj.insert("max_tokens".to_string(), Value::from(max_tokens));
+    }
+    if let Some(tools) = build_tools(anthropic.get("tools")) {
+        obj.insert("tools".to_string(), tools);
+    }
+    if let Some(choice) = build_tool_choice(anthropic.get("tool_choice")) {
+        obj.insert("tool_choice".to_string(), choice);
+    }
+    // `prompt_cache_key` is an ordinary OpenAI field, not a Moonshot extension, and an endpoint
+    // that does not know it ignores it.
+    if let Some(sid) = session_id {
+        obj.insert(
+            "prompt_cache_key".to_string(),
+            Value::String(sid.to_string()),
+        );
+    }
+
+    Ok(body)
+}
+
 /// Anthropic `/v1/messages` body -> Kimi chat-completions request body.
 pub fn build_request_body(
     anthropic: &Value,
@@ -80,22 +145,7 @@ pub fn build_request_body(
         .map(|m| m.min(MAX_TOKENS_CAP))
         .unwrap_or(MAX_TOKENS_CAP);
 
-    let mut messages: Vec<Value> = Vec::new();
-
-    // System -> a leading {role:"system"} message (billing-header blocks dropped, joined "\n\n").
-    if let Some(system) = build_system(anthropic.get("system")) {
-        messages.push(json!({"role": "system", "content": system}));
-    }
-
-    if let Some(arr) = anthropic.get("messages").and_then(Value::as_array) {
-        for msg in arr {
-            let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
-            match role {
-                "assistant" => messages.push(build_assistant(msg)),
-                _ => build_user(msg, &mut messages),
-            }
-        }
-    }
+    let messages = build_chat_messages(anthropic);
 
     let mut body = json!({
         "model": WIRE_MODEL,

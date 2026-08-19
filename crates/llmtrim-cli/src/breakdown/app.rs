@@ -378,6 +378,7 @@ pub fn run(
         println!("  llmtrim sub auth codex login   # ChatGPT / Codex plan");
         println!("  llmtrim sub auth kimi login    # Kimi coding plan");
         println!("  llmtrim sub auth minimax login # MiniMax Token Plan");
+        println!("  llmtrim sub auth custom login  # your own endpoint (key optional)");
         println!("  llmtrim sub on codex           # enable after login");
     }
     #[cfg(feature = "intercept")]

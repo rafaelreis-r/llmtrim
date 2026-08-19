@@ -89,6 +89,13 @@ fn definitions() -> Vec<Agent> {
             description: "Use when the user asks to delegate work to MiniMax or a MiniMax subagent.".into(),
             route: "minimax".into(),
         },
+        // No per-model variants: llmtrim cannot enumerate a user endpoint's models, so the tier
+        // mapping decides which one a routed turn lands on.
+        Agent {
+            name: "llmtrim-custom".into(),
+            description: "Use when the user asks to delegate work to their own configured endpoint (the `custom` subscription reroute target).".into(),
+            route: "custom".into(),
+        },
     ];
     for model in CODEX_MODELS {
         agents.push(Agent {
@@ -334,5 +341,24 @@ mod tests {
                 .iter()
                 .any(|agent| agent.route.starts_with("minimax/"))
         );
+    }
+
+    #[test]
+    fn custom_is_a_single_provider_agent() {
+        let agents = definitions();
+        assert_eq!(
+            agents
+                .iter()
+                .filter(|agent| agent.route == "custom")
+                .count(),
+            1
+        );
+        // llmtrim cannot enumerate a user endpoint's models, so there is no `custom/<id>` agent.
+        assert!(
+            !agents
+                .iter()
+                .any(|agent| agent.route.starts_with("custom/"))
+        );
+        assert!(agents.iter().any(|agent| agent.name == "llmtrim-custom"));
     }
 }

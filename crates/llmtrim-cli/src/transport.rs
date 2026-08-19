@@ -73,13 +73,17 @@ pub fn upstream_proxy_url(bind_addr: Option<std::net::SocketAddr>) -> Result<Opt
     Ok(Some(url))
 }
 
-/// Returns true if `host` (already extracted, without brackets) is any loopback alias.
-/// Note: only `127.0.0.1` is checked explicitly; `127.x.x.x` beyond `127.0.0.1` is also
-/// technically loopback on Linux, but those addresses are an unguarded edge case here —
-/// the risk is low because corporate proxies never live on loopback ranges other than
-/// `127.0.0.1`, so a false-negative means a mis-typed proxy URL, not an exploit path.
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+/// Returns true if `host` is any loopback alias. Accepts bracketed IPv6 because Hyper preserves
+/// brackets in some URI paths while the proxy/config parsers return plain `::1` in others.
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Reject upstreams that point at llmtrim's own listen address (same loopback host + same
@@ -162,14 +166,27 @@ fn validate_proxy_url(url: &str, bind_addr: Option<std::net::SocketAddr>) -> Res
 /// Extract just the host from a proxy URL like `http://user:pass@host:port/`.
 fn proxy_host(url: &str) -> Option<&str> {
     let after_scheme = url.split_once("://")?.1;
-    // Strip userinfo
+    // Strip userinfo.
     let without_userinfo = after_scheme
         .rfind('@')
         .map(|i| &after_scheme[i + 1..])
         .unwrap_or(after_scheme);
-    // Strip port and path
-    let host = without_userinfo.split([':', '/', '?']).next()?;
+    let authority = without_userinfo.split(['/', '?']).next()?;
+    // A bracketed IPv6 literal contains colons that are part of the host, not a port separator.
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next()?
+    } else {
+        authority.split(':').next()?
+    };
     (!host.is_empty()).then_some(host)
+}
+
+/// True when `url` targets a loopback host. A configured `upstream_proxy` exists for corporate
+/// egress and cannot reach a service on the caller's own machine, so a request to loopback must
+/// skip it. Reuses [`proxy_host`] and [`is_loopback_host`] rather than matching hosts a second
+/// way, so the two paths cannot drift apart.
+fn url_is_loopback(url: &str) -> bool {
+    proxy_host(url).is_some_and(is_loopback_host)
 }
 
 /// Build a `ureq::Proxy` from a URL string. Cheap; ureq 3 proxy construction just parses.
@@ -305,10 +322,11 @@ pub fn forward_post(
     body: &str,
     proxy_url: Option<&str>,
 ) -> Result<Upstream> {
-    // Suppress ambient HTTPS_PROXY (points at us) unless an explicit upstream proxy is set.
+    // Suppress ambient HTTPS_PROXY (points at us) unless an explicit upstream proxy is set. A
+    // loopback target skips the proxy too: a corporate egress proxy cannot route to this machine.
     let proxy = match proxy_url {
-        Some(u) => Some(make_proxy(u)?),
-        None => None,
+        Some(u) if !url_is_loopback(url) => Some(make_proxy(u)?),
+        _ => None,
     };
     let mut req = ureq::post(url)
         .config()
@@ -522,6 +540,26 @@ mod tests {
         );
         assert_eq!(proxy_host("http://proxy.corp:3128"), Some("proxy.corp"));
         assert_eq!(proxy_host("http://proxy.corp/"), Some("proxy.corp"));
+        assert_eq!(proxy_host("http://[::1]:8765/v1"), Some("::1"));
         assert_eq!(proxy_host("not-a-url"), None);
+    }
+
+    #[test]
+    fn loopback_targets_are_recognized() {
+        assert!(url_is_loopback("http://127.0.0.1:8765/v1/messages"));
+        assert!(url_is_loopback("http://localhost:8765/v1/messages"));
+        assert!(url_is_loopback("http://LOCALHOST/v1/messages"));
+        assert!(url_is_loopback("https://127.0.0.1/anthropic/v1/messages"));
+        assert!(url_is_loopback("http://[::1]:8765/v1/messages"));
+        assert!(url_is_loopback("http://127.42.0.9:8765/v1/messages"));
+    }
+
+    #[test]
+    fn remote_targets_are_not_loopback() {
+        assert!(!url_is_loopback("https://api.anthropic.com/v1/messages"));
+        assert!(!url_is_loopback("https://llm.internal:8443/v1/messages"));
+        // A hostname that merely contains "localhost" is a different host.
+        assert!(!url_is_loopback("https://localhost.evil.test/v1/messages"));
+        assert!(!url_is_loopback("not-a-url"));
     }
 }

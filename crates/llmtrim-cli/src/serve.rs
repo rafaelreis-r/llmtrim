@@ -29,7 +29,7 @@ pub fn ensure_ca() -> anyhow::Result<(String, String)> {
 }
 
 #[cfg(feature = "intercept")]
-pub use imp::{ca_cert_path, ensure_ca, run, run_supervised};
+pub use imp::{ca_cert_path, ensure_ca, run, run_supervised, validate_custom_config};
 
 #[cfg(feature = "intercept")]
 mod imp {
@@ -61,6 +61,31 @@ mod imp {
     use llmtrim_core::config::{DenseConfig, RuntimeConfig};
     use llmtrim_core::ir::ProviderKind;
     use llmtrim_core::memo::Memo;
+
+    /// Proxy every public upstream but connect to loopback directly. `LLMTRIM_UPSTREAM_PROXY`
+    /// exists for corporate egress; sending a local custom endpoint through it either fails or
+    /// exposes prompts/credentials to a proxy that cannot route back to this machine.
+    fn upstream_proxy_intercept() -> Intercept {
+        Intercept::from(
+            |_scheme: Option<&str>, host: Option<&str>, _port: Option<u16>| {
+                !host.is_some_and(crate::transport::is_loopback_host)
+            },
+        )
+    }
+
+    /// Whether startup must validate and publish the custom endpoint. A saved table counts even
+    /// when another provider is globally active: a window-local `/sub on custom` can arrive later.
+    fn custom_endpoint_needed(
+        active: Option<crate::reroute::SubProvider>,
+        chain: &[String],
+        config_present: bool,
+    ) -> bool {
+        config_present
+            || active == Some(crate::reroute::SubProvider::Custom)
+            || chain.iter().any(|p| {
+                crate::reroute::SubProvider::parse(p) == Some(crate::reroute::SubProvider::Custom)
+            })
+    }
 
     /// The exact endpoint hosts of every provider in the `llm_providers` registry — the
     /// maintained upstream source of truth. The CA is name-constrained to these (plus their
@@ -220,6 +245,27 @@ mod imp {
             return Some(ProviderKind::OpenAi);
         }
         None
+    }
+
+    fn configured_bind_addr(port: u16) -> Result<SocketAddr> {
+        let bind_ip: std::net::IpAddr = match RuntimeConfig::get().bind.clone() {
+            Some(s) => s
+                .parse()
+                .with_context(|| format!("bind address is not a valid IP: {s}"))?,
+            None => std::net::IpAddr::from([127, 0, 0, 1]),
+        };
+        Ok(SocketAddr::from((bind_ip, port)))
+    }
+
+    /// Validate the saved custom endpoint exactly as daemon startup will, for CLI activation and
+    /// status paths that must fail before claiming success or rewriting config.
+    pub fn validate_custom_config(
+        raw: Option<&llmtrim_core::config::SubCustom>,
+        port: u16,
+    ) -> Result<crate::reroute::custom::Endpoint> {
+        crate::reroute::custom::endpoint_at(raw, Some(configured_bind_addr(port)?), |host| {
+            provider_for_host(host).is_some()
+        })
     }
 
     /// Endpoints whose POST bodies we may compress: text-generation only. Embeddings,
@@ -2708,6 +2754,24 @@ mod imp {
             }
             capture_reroute(&sent_body, session_id.as_deref(), sub.as_str());
 
+            // Parse before recording pending state or touching the original request. A malformed
+            // custom destination must fail closed here: retaining the Anthropic URI after custom
+            // headers/body were built could leak a prompt or bearer credential to Anthropic.
+            let upstream_uri = match rewrite.url().parse::<hudsucker::hyper::Uri>() {
+                Ok(uri) => uri,
+                Err(e) => {
+                    eprintln!(
+                        "llmtrim: refusing invalid {} upstream URI: {e}",
+                        rewrite.provider.as_str()
+                    );
+                    return anthropic_error(
+                        500,
+                        "llmtrim: configured reroute endpoint produced an invalid upstream URI",
+                    )
+                    .into();
+                }
+            };
+
             // Record intent: provider stays Anthropic (we emit Anthropic SSE, which `Finalize`
             // measures); model is the resolved upstream model; `reroute` marks the response path.
             // `anthropic_snapshot` is the Anthropic body actually translated (post-compress) so a
@@ -2730,7 +2794,7 @@ mod imp {
                     model: rewrite.model.clone(),
                     client_model: client_model.clone(),
                     replay: Some(RerouteReplay {
-                        url: format!("https://{}{}", rewrite.host, rewrite.path),
+                        url: rewrite.url(),
                         headers: rewrite.headers.clone(),
                         body: Arc::new(sent_body.clone()),
                     }),
@@ -2741,7 +2805,7 @@ mod imp {
                 fallback: None,
                 compact: compact_current.map(|_| CompactAttempt {
                     candidates: compact_candidates,
-                    url: format!("https://{}{}", rewrite.host, rewrite.path),
+                    url: rewrite.url(),
                     headers: rewrite.headers.clone(),
                     original_body: Arc::new(bytes.to_vec()),
                     max_tokens,
@@ -2751,12 +2815,9 @@ mod imp {
                 }),
             });
 
-            // Retarget the request onto the provider host + path.
-            if let Ok(uri) =
-                format!("https://{}{}", rewrite.host, rewrite.path).parse::<hudsucker::hyper::Uri>()
-            {
-                parts.uri = uri;
-            }
+            // Retarget the request onto the provider host + path. Parsed before pending/header
+            // mutation above, so this assignment cannot silently retain the Anthropic URI.
+            parts.uri = upstream_uri;
             // Strip the client's Anthropic auth + hop headers; hyper sets host/content-length.
             parts.headers.remove(header::HOST);
             parts.headers.remove(header::CONTENT_LENGTH);
@@ -3760,7 +3821,7 @@ mod imp {
                     sent_body = serialized;
                 }
             }
-            let url = format!("https://{}{}", rewrite.host, rewrite.path);
+            let url = rewrite.url();
             let headers = rewrite.headers.clone();
             let body = String::from_utf8_lossy(&sent_body).into_owned();
             let proxy = self.upstream_proxy.clone();
@@ -5354,13 +5415,7 @@ mod imp {
 
         // Loopback by default — a MITM proxy must not be reachable off-host unless asked.
         // LLMTRIM_BIND=0.0.0.0 opts in (containers: port mapping can't reach loopback).
-        let bind_ip: std::net::IpAddr = match RuntimeConfig::get().bind.clone() {
-            Some(s) => s
-                .parse()
-                .with_context(|| format!("bind address is not a valid IP: {s}"))?,
-            None => std::net::IpAddr::from([127, 0, 0, 1]),
-        };
-        let addr = SocketAddr::from((bind_ip, port));
+        let addr = configured_bind_addr(port)?;
 
         // Validate and read the upstream proxy setting once at startup so a bad URL is a hard
         // error before any traffic flows, not a surprise on the first replay. Pass the bind
@@ -5400,13 +5455,59 @@ mod imp {
                 // that still doesn't parse is a typo (`sub = "codexx"`): warn once at startup so a
                 // misconfigured opt-in doesn't silently run with reroute disabled.
                 let raw = RuntimeConfig::get().sub.as_deref();
-                let parsed = raw.and_then(crate::reroute::SubProvider::parse);
+                let mut parsed = raw.and_then(crate::reroute::SubProvider::parse);
                 if parsed.is_none()
                     && let Some(r) = raw
                 {
                     eprintln!(
-                        "llmtrim: unknown sub provider '{r}' — reroute disabled (expected codex|kimi|grok|minimax)"
+                        "llmtrim: unknown sub provider '{r}' — reroute disabled (expected codex|kimi|grok|minimax|custom)"
                     );
+                }
+                // `custom` carries its endpoint in config rather than in constants, so validate it
+                // once here and publish the result. This is the only layer that knows llmtrim's
+                // own listen address and which hosts it intercepts, both of which the loop guard
+                // needs. A bad endpoint disables the reroute with the offending key named, rather
+                // than failing opaquely mid-turn.
+                //
+                // The fallback chain is checked too, not just the active provider: `custom` can
+                // appear only in `sub.chain`, and without publishing the endpoint here the first
+                // fallback turn would fail with "no endpoint configured" instead of routing.
+                let custom_active = parsed == Some(crate::reroute::SubProvider::Custom);
+                let custom_in_chain = RuntimeConfig::get()
+                    .sub_chain
+                    .iter()
+                    .any(|p| crate::reroute::SubProvider::parse(p) == Some(crate::reroute::SubProvider::Custom));
+                if custom_endpoint_needed(
+                    parsed,
+                    &RuntimeConfig::get().sub_chain,
+                    RuntimeConfig::get().sub_custom.is_some(),
+                ) {
+                    match validate_custom_config(RuntimeConfig::get().sub_custom.as_ref(), port) {
+                        Ok(endpoint) => {
+                            eprintln!(
+                                "llmtrim: sub custom → {}://{}{} ({})",
+                                endpoint.scheme,
+                                endpoint.authority,
+                                endpoint.path,
+                                endpoint.format.as_str()
+                            );
+                            crate::reroute::custom::set_configured(Some(endpoint));
+                        }
+                        Err(e) => {
+                            crate::reroute::custom::set_configured(None);
+                            if custom_active {
+                                eprintln!("llmtrim: {e} — reroute disabled");
+                                parsed = None;
+                            } else if custom_in_chain {
+                                // Only a chain entry: the active provider still works, so this
+                                // narrows the fallback rather than disabling the reroute.
+                                eprintln!("llmtrim: {e} — dropped from the sub fallback chain");
+                            } else {
+                                // Saved for a possible window-local route, but not active yet.
+                                eprintln!("llmtrim: {e} — window-local custom routing unavailable");
+                            }
+                        }
+                    }
                 }
                 parsed
             },
@@ -5420,8 +5521,16 @@ mod imp {
                             // Silently dropping it would leave a typo'd chain quietly shorter than
                             // the user configured — and the fallback they think they have missing.
                             eprintln!(
-                                "llmtrim: unknown provider '{p}' in the sub fallback chain — ignored (expected codex|kimi|grok|minimax)"
+                                "llmtrim: unknown provider '{p}' in the sub fallback chain — ignored (expected codex|kimi|grok|minimax|custom)"
                             );
+                        }
+                        // A `custom` entry whose endpoint failed validation above was already
+                        // reported; keeping it in the chain would only defer the same failure to
+                        // the first fallback turn.
+                        if parsed == Some(crate::reroute::SubProvider::Custom)
+                            && crate::reroute::custom::configured().is_none()
+                        {
+                            return None;
                         }
                         parsed
                     })
@@ -5487,7 +5596,7 @@ mod imp {
                             crate::transport::redact_proxy_url(upstream_url)
                         )
                     })?;
-            let upstream_proxy_spec = UpstreamProxy::new(Intercept::All, upstream_uri);
+            let upstream_proxy_spec = UpstreamProxy::new(upstream_proxy_intercept(), upstream_uri);
             // ProxyConnector has two distinct connection roles:
             //  - Its INNER connector dials the PROXY itself. The upstream proxy is http://,
             //    so a plain HttpConnector is correct — no TLS to the proxy.
@@ -7360,6 +7469,43 @@ mod imp {
             let mut v = serde_json::json!("not an object");
             apply_sub_effort(&mut v, Some("high"));
             assert!(v.is_string());
+        }
+
+        #[test]
+        fn saved_custom_config_is_published_for_a_later_window_override() {
+            assert!(custom_endpoint_needed(None, &[], true));
+            assert!(custom_endpoint_needed(
+                Some(crate::reroute::SubProvider::Codex),
+                &[],
+                true
+            ));
+            assert!(custom_endpoint_needed(
+                Some(crate::reroute::SubProvider::Custom),
+                &[],
+                false
+            ));
+            assert!(custom_endpoint_needed(None, &["custom".to_string()], false));
+            assert!(!custom_endpoint_needed(None, &[], false));
+        }
+
+        #[test]
+        fn upstream_proxy_bypasses_loopback_on_the_streaming_hot_path() {
+            let intercept = upstream_proxy_intercept();
+            for url in [
+                "http://127.0.0.1:8765/v1/messages",
+                "http://localhost:8765/v1/messages",
+                "http://[::1]:8765/v1/messages",
+            ] {
+                let uri = url.parse::<hudsucker::hyper::Uri>().unwrap();
+                assert!(
+                    !intercept.matches(&uri),
+                    "loopback must bypass proxy: {url}"
+                );
+            }
+            let public = "https://api.anthropic.com/v1/messages"
+                .parse::<hudsucker::hyper::Uri>()
+                .unwrap();
+            assert!(intercept.matches(&public), "public upstream must use proxy");
         }
 
         // ── M0-2: compress_blocking actual-compression guarantee ─────────────

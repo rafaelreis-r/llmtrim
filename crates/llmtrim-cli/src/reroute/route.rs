@@ -102,7 +102,8 @@ fn parse_marker(text: &str) -> Result<RequestRoute> {
         .filter(|p| p.as_str() == route.split('/').next().unwrap())
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "llmtrim: route marker provider must be canonical (codex, kimi, grok, or minimax)"
+                "llmtrim: route marker provider must be canonical (codex, kimi, grok, minimax, \
+                 or custom)"
             )
         })?;
     let model = pieces
@@ -141,12 +142,15 @@ pub fn resolve_explicit_model(provider: SubProvider, value: &str) -> Result<Stri
             "minimax" | "m3" | "minimaxm3" => super::MINIMAX_MODEL,
             _ => value,
         },
+        // No curated aliases: llmtrim does not know a user endpoint's model names.
+        SubProvider::Custom => value,
     };
     let accepted = match provider {
         SubProvider::Codex => super::CODEX_MODELS.contains(&model),
         SubProvider::Grok => super::GROK_MODELS.contains(&model),
         SubProvider::Kimi => model == super::KIMI_MODEL,
         SubProvider::Minimax => model == super::MINIMAX_MODEL,
+        SubProvider::Custom => !model.trim().is_empty(),
     };
     if accepted {
         // Preserve provider-canonical casing: MiniMax-M3 is case-sensitive. Existing providers use
@@ -158,6 +162,7 @@ pub fn resolve_explicit_model(provider: SubProvider, value: &str) -> Result<Stri
         SubProvider::Grok => super::GROK_MODELS.join(", "),
         SubProvider::Kimi => super::KIMI_MODEL.to_string(),
         SubProvider::Minimax => super::MINIMAX_MODEL.to_string(),
+        SubProvider::Custom => "any non-empty model id".to_string(),
     };
     bail!(
         "llmtrim: unknown {provider} route model `{value}`; supported models: {supported}",

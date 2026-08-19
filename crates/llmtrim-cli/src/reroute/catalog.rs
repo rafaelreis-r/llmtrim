@@ -28,7 +28,10 @@ pub struct CatalogEntry {
 /// Codex: the curated [`CODEX_MODELS`] set (the ids the ChatGPT backend accepts), each enriched
 ///   with pricing looked up from `pricing.json`. Kimi: a single entry [`KIMI_MODEL`] enriched from
 ///   pricing if present.
-pub fn models_for(provider: SubProvider) -> Vec<CatalogEntry> {
+pub fn models_for(
+    provider: SubProvider,
+    tiers: &std::collections::BTreeMap<String, String>,
+) -> Vec<CatalogEntry> {
     match provider {
         SubProvider::Codex => CODEX_MODELS
             .iter()
@@ -43,6 +46,17 @@ pub fn models_for(provider: SubProvider) -> Vec<CatalogEntry> {
             .collect(),
         SubProvider::Minimax => {
             vec![entry_for(MINIMAX_MODEL, &["minimax/"])]
+        }
+        // llmtrim ships no catalog for a user-run endpoint, so the mapping *is* the catalog: the
+        // distinct model ids the user configured, in stable order, deduplicated. Pricing is
+        // looked up the same way and simply comes back blank for an id `pricing.json` never saw.
+        SubProvider::Custom => {
+            let mut seen = std::collections::BTreeSet::new();
+            tiers
+                .values()
+                .filter(|id| seen.insert((*id).clone()))
+                .map(|id| entry_for(id, &[]))
+                .collect()
         }
     }
 }
@@ -108,7 +122,7 @@ mod tests {
 
     #[test]
     fn codex_returns_exactly_curated_ids() {
-        let ids: Vec<String> = models_for(SubProvider::Codex)
+        let ids: Vec<String> = models_for(SubProvider::Codex, &Default::default())
             .into_iter()
             .map(|e| e.id)
             .collect();
@@ -117,21 +131,21 @@ mod tests {
 
     #[test]
     fn kimi_returns_single_entry() {
-        let entries = models_for(SubProvider::Kimi);
+        let entries = models_for(SubProvider::Kimi, &Default::default());
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, KIMI_MODEL);
     }
 
     #[test]
     fn minimax_returns_single_entry() {
-        let entries = models_for(SubProvider::Minimax);
+        let entries = models_for(SubProvider::Minimax, &Default::default());
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, MINIMAX_MODEL);
     }
 
     #[test]
     fn grok_returns_curated_ids() {
-        let ids: Vec<String> = models_for(SubProvider::Grok)
+        let ids: Vec<String> = models_for(SubProvider::Grok, &Default::default())
             .into_iter()
             .map(|e| e.id)
             .collect();
@@ -141,7 +155,7 @@ mod tests {
     #[test]
     fn known_id_has_pricing_matching_snapshot() {
         // gpt-5.5 is keyed "openai/gpt-5.5" in the snapshot.
-        let gpt55 = models_for(SubProvider::Codex)
+        let gpt55 = models_for(SubProvider::Codex, &Default::default())
             .into_iter()
             .find(|e| e.id == "gpt-5.5")
             .expect("gpt-5.5 in the Codex catalog");
@@ -151,6 +165,68 @@ mod tests {
         assert_eq!(gpt55.input, Some(expected));
         assert!(gpt55.output.is_some());
         assert!(gpt55.cache_read.is_some());
+    }
+
+    #[test]
+    fn custom_catalog_is_the_configured_mapping_deduplicated() {
+        let tiers: std::collections::BTreeMap<String, String> = [
+            ("fable", "big"),
+            ("haiku", "small"),
+            ("opus", "big"),
+            ("sonnet", "big"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let ids: Vec<String> = models_for(SubProvider::Custom, &tiers)
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(ids, vec!["big".to_string(), "small".to_string()]);
+    }
+
+    #[test]
+    fn custom_ids_price_blank_when_the_snapshot_never_saw_them() {
+        let tiers: std::collections::BTreeMap<String, String> = [(
+            "opus".to_string(),
+            "totally-not-a-real-model-xyz".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let entries = models_for(SubProvider::Custom, &tiers);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].input, None);
+        assert_eq!(entries[0].output, None);
+    }
+
+    #[test]
+    fn custom_catalog_is_empty_without_a_mapping() {
+        assert!(models_for(SubProvider::Custom, &Default::default()).is_empty());
+    }
+
+    #[test]
+    fn the_other_providers_ignore_the_tier_map() {
+        // The new parameter must not change what the four shipped providers return.
+        let noisy: std::collections::BTreeMap<String, String> =
+            [("opus".to_string(), "irrelevant".to_string())]
+                .into_iter()
+                .collect();
+        for provider in [
+            SubProvider::Codex,
+            SubProvider::Kimi,
+            SubProvider::Grok,
+            SubProvider::Minimax,
+        ] {
+            let with: Vec<String> = models_for(provider, &noisy)
+                .into_iter()
+                .map(|e| e.id)
+                .collect();
+            let without: Vec<String> = models_for(provider, &Default::default())
+                .into_iter()
+                .map(|e| e.id)
+                .collect();
+            assert_eq!(with, without, "{}", provider.as_str());
+        }
     }
 
     #[test]

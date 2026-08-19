@@ -51,7 +51,7 @@ Get started:
   update     Update to the latest release and refresh integrations
   ensure     Bring this machine to the recommended current state
   wrap       Launch an agent (claude, codex, …) routed through the interceptor
-  sub        Reroute Claude Code to another subscription's backend (codex|kimi|grok|minimax)
+  sub        Reroute Claude Code to another subscription's backend (codex|kimi|grok|minimax|custom)
   agents     Install routed Claude Code subagents (Grok, Codex/Terra, Kimi)
   tray       Open the desktop tray app (savings menu-bar / system-tray)
 
@@ -473,9 +473,9 @@ enum AgentsCmd {
 /// Subscription reroute: send Claude Code traffic to another subscription's backend.
 #[derive(Subcommand)]
 enum SubCmd {
-    /// Open the interactive tier→model mapping editor for a provider (codex|kimi|grok|minimax).
+    /// Open the interactive tier→model mapping editor for a provider (codex|kimi|grok|minimax|custom).
     Setup {
-        /// Provider to edit: codex|kimi|grok|minimax.
+        /// Provider to edit: codex|kimi|grok|minimax|custom.
         provider: String,
     },
     /// Enable reroute to a provider (writes `sub = <provider>` to the config).
@@ -484,7 +484,7 @@ enum SubCmd {
     /// are accepted aliases.
     #[command(visible_alias = "use", alias = "start")]
     On {
-        /// Provider to route to: codex|kimi|grok|minimax. Omit to re-enable the last provider used.
+        /// Provider to route to: codex|kimi|grok|minimax|custom. Omit to re-enable the last provider used.
         provider: Option<String>,
         /// Don't restart a running interceptor to apply the change (just print the hint).
         #[arg(long)]
@@ -528,7 +528,7 @@ enum SubCmd {
     /// Map one incoming model (a Claude tier `opus|sonnet|haiku|fable`, or an exact model id) to a
     /// provider model. Non-interactive form of `setup`, for scripts and the tray.
     Map {
-        /// Provider whose mapping to edit: codex|kimi|grok|minimax.
+        /// Provider whose mapping to edit: codex|kimi|grok|minimax|custom.
         provider: String,
         /// Incoming model or tier name to map from.
         from: String,
@@ -540,7 +540,7 @@ enum SubCmd {
     },
     /// Remove one mapping entry (falls back to the preset default for that model).
     Unmap {
-        /// Provider whose mapping to edit: codex|kimi|grok|minimax.
+        /// Provider whose mapping to edit: codex|kimi|grok|minimax|custom.
         provider: String,
         /// Incoming model or tier name to unmap.
         from: String,
@@ -550,7 +550,7 @@ enum SubCmd {
     },
     /// List the provider's candidate models (for autocompletion). `--json` for machine output.
     Models {
-        /// Provider: codex|kimi|grok|minimax.
+        /// Provider: codex|kimi|grok|minimax|custom.
         provider: String,
         /// Emit a JSON array of model ids.
         #[arg(long)]
@@ -564,7 +564,7 @@ enum SubCmd {
     },
     /// Sign in / out of a subscription (`llmtrim sub auth codex login`).
     Auth {
-        /// Provider: codex|kimi|grok|minimax.
+        /// Provider: codex|kimi|grok|minimax|custom.
         provider: String,
         #[command(subcommand)]
         action: AuthAction,
@@ -813,7 +813,7 @@ fn window_sub_provider(requested: Option<&str>) -> Result<String> {
     let configured = match requested {
         Some(raw) => {
             let p = SubProvider::parse(raw).ok_or_else(|| {
-                anyhow::anyhow!("unknown provider '{raw}' (codex|kimi|grok|minimax)")
+                anyhow::anyhow!("unknown provider '{raw}' (codex|kimi|grok|minimax|custom)")
             })?;
             p.as_str().to_string()
         }
@@ -822,16 +822,18 @@ fn window_sub_provider(requested: Option<&str>) -> Result<String> {
             .clone()
             .or_else(llmtrim_core::config::sub_reenable_provider)
             .context(
-                "no provider to re-enable — pass one (`/sub on grok`) or run `llmtrim sub on codex|kimi|grok|minimax` first",
+                "no provider to re-enable — pass one (`/sub on grok`) or run `llmtrim sub on codex|kimi|grok|minimax|custom` first",
             )?,
     };
     let provider =
         SubProvider::parse(&configured).context("configured subscription provider is invalid")?;
-    let logged_in = llmtrim::reroute::auth::auth_status_json(provider)
-        .get("logged_in")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    if !logged_in {
+    if !llmtrim::reroute::auth::auth_ready(provider) {
+        if provider == SubProvider::Custom {
+            bail!(
+                "custom credential state is unreadable or invalid — run \
+                 `llmtrim sub auth custom status`"
+            );
+        }
         bail!(
             "{} is not signed in — run `llmtrim sub auth {} login` first",
             provider.as_str(),
@@ -945,7 +947,7 @@ fn run_window_sub(args: Vec<String>) -> Result<()> {
                     }
                     None => println!("This window follows the global subscription policy."),
                 },
-                _ => bail!("usage: /sub on [codex|kimi|grok|minimax] | off | status"),
+                _ => bail!("usage: /sub on [codex|kimi|grok|minimax|custom] | off | status"),
             }
         }
         _ => bail!("unknown window-sub action"),
@@ -960,7 +962,7 @@ fn main() {
     }
 }
 
-/// Handle `llmtrim <codex|kimi|grok|minimax> auth <action>`.
+/// Handle `llmtrim <codex|kimi|grok|minimax|custom> auth <action>`.
 #[cfg(feature = "intercept")]
 fn run_auth(provider: &str, action: AuthAction) -> Result<()> {
     use llmtrim::reroute::{SubProvider, auth};
@@ -993,22 +995,49 @@ fn run_auth(provider: &str, action: AuthAction) -> Result<()> {
         }
         ("minimax", AuthAction::Status { .. }) => auth::minimax_status(),
         ("minimax", AuthAction::Logout) => auth::minimax_logout(),
-        (other, _) => anyhow::bail!("unknown provider '{other}' (codex|kimi|grok|minimax)"),
+        ("custom", AuthAction::Login) => auth::custom_login(),
+        ("custom", AuthAction::Device) => {
+            anyhow::bail!(
+                "custom uses a static key (or none at all) — use `llmtrim sub auth custom login`"
+            )
+        }
+        ("custom", AuthAction::Status { .. }) => auth::custom_status(),
+        ("custom", AuthAction::Logout) => auth::custom_logout(),
+        (other, _) => anyhow::bail!("unknown provider '{other}' (codex|kimi|grok|minimax|custom)"),
     }
 }
 
 // No non-intercept `run_auth` stub: auth is only dispatched from `run_sub`'s `Auth` arm, which is
 // itself `#[cfg(feature = "intercept")]`, so a non-intercept build never references it.
 
-/// Report that reroute is now on, nudging to sign in only when there's no stored token. Returns
-/// whether a token is present: when it isn't, the caller skips the daemon restart (routing can't
-/// work until sign-in, so applying it now is pointless).
+/// Whether enabling a provider should restart the daemon now. Custom is ready without a stored
+/// login only when its optional auth state is readable (missing file is valid; corrupt is not).
+#[cfg(feature = "intercept")]
+fn reroute_auth_ready(
+    p: llmtrim::reroute::SubProvider,
+    logged_in: bool,
+    auth_state_readable: bool,
+) -> bool {
+    logged_in || (p == llmtrim::reroute::SubProvider::Custom && auth_state_readable)
+}
+
+/// Report that reroute is now on. Returns whether the daemon should restart immediately. A custom
+/// endpoint is ready even with no stored credential; treating it as signed out left the running
+/// daemon on its old config until a manual `start --force`.
 #[cfg(feature = "intercept")]
 fn print_reroute_enabled(p: llmtrim::reroute::SubProvider) -> bool {
     let logged_in =
         llmtrim::reroute::auth::auth_status_json(p)["logged_in"].as_bool() == Some(true);
+    let ready = reroute_auth_ready(p, logged_in, llmtrim::reroute::auth::auth_ready(p));
     if logged_in {
         println!("Reroute enabled: {}.", p.as_str());
+    } else if ready {
+        println!("Reroute enabled: custom (no credential stored; requests omit Authorization).");
+    } else if p == llmtrim::reroute::SubProvider::Custom {
+        println!(
+            "Reroute saved, but the custom credential file is unreadable or invalid. \
+             Run `llmtrim sub auth custom status`."
+        );
     } else {
         println!(
             "Reroute enabled: {}. Sign in with `llmtrim sub auth {} login`, then \
@@ -1017,7 +1046,7 @@ fn print_reroute_enabled(p: llmtrim::reroute::SubProvider) -> bool {
             p.as_str()
         );
     }
-    logged_in
+    ready
 }
 
 /// Reconcile Claude Code's dummy Anthropic auth with `sub_skip_anthropic_login()`.
@@ -1207,8 +1236,9 @@ fn run_agents(action: AgentsCmd) -> Result<()> {
 fn run_sub(action: SubCmd) -> Result<()> {
     use llmtrim::reroute::{SubProvider, Tier, default_codex_tier_model};
     let parse = |p: &str| {
-        SubProvider::parse(p)
-            .ok_or_else(|| anyhow::anyhow!("unknown provider '{p}' (codex|kimi|grok|minimax)"))
+        SubProvider::parse(p).ok_or_else(|| {
+            anyhow::anyhow!("unknown provider '{p}' (codex|kimi|grok|minimax|custom)")
+        })
     };
     match action {
         SubCmd::Setup { provider } => {
@@ -1242,7 +1272,7 @@ fn run_sub(action: SubCmd) -> Result<()> {
             provider,
             no_restart,
         } => {
-            let logged_in = match provider {
+            let ready = match provider {
                 // Explicit provider: (re)write the default preset, as `use` always has.
                 Some(provider) => {
                     let p = parse(&provider)?;
@@ -1266,10 +1296,30 @@ fn run_sub(action: SubCmd) -> Result<()> {
                         }
                         // Kimi and MiniMax are single-model: no tier map to seed.
                         SubProvider::Kimi | SubProvider::Minimax => {}
+                        // Custom has no built-in preset; the config reader already filled every
+                        // tier from `sub.custom.model`, so seeding here would overwrite the
+                        // user's own mapping with a copy of itself.
+                        SubProvider::Custom => {}
                         // SubProvider is non_exhaustive for semver; new backends need a map here.
                         _ => {}
                     }
-                    llmtrim_core::config::write_sub_mapping(p.as_str(), &map)?;
+                    if p == SubProvider::Custom {
+                        // Custom's provider table owns endpoint/format/model. The ordinary
+                        // `write_sub_mapping` path resets a provider table wholesale to `tiers`,
+                        // which would erase all three. Validate first, then change only `active`.
+                        let port = llmtrim::daemon::running()
+                            .map(|state| state.port)
+                            .unwrap_or(llmtrim::setup::DEFAULT_PORT);
+                        llmtrim::serve::validate_custom_config(
+                            llmtrim_core::config::RuntimeConfig::get()
+                                .sub_custom
+                                .as_ref(),
+                            port,
+                        )?;
+                        llmtrim_core::config::enable_sub(p.as_str())?;
+                    } else {
+                        llmtrim_core::config::write_sub_mapping(p.as_str(), &map)?;
+                    }
                     print_reroute_enabled(p)
                 }
                 // Bare `sub on`: restore the last provider, keeping its saved mapping.
@@ -1284,9 +1334,9 @@ fn run_sub(action: SubCmd) -> Result<()> {
                     print_reroute_enabled(p)
                 }
             };
-            // Claude auth-env sync always runs (independent of provider login). Daemon restart
-            // is still skipped when signed out — routing can't work until sign-in anyway.
-            if logged_in {
+            // Claude auth-env sync always runs. Restart only when the provider can route now;
+            // Custom may be ready without a stored key.
+            if ready {
                 apply_sub_change(no_restart);
             } else {
                 sync_claude_sub_auth();
@@ -1390,7 +1440,10 @@ fn run_sub(action: SubCmd) -> Result<()> {
         }
         SubCmd::Models { provider, json } => {
             let p = parse(&provider)?;
-            let ids: Vec<String> = llmtrim::reroute::catalog::models_for(p)
+            // Custom has no built-in catalog: its mapping is the catalog, so pass the saved
+            // tier table. The other providers ignore it.
+            let tiers = llmtrim_core::config::sub_tiers_for(p.as_str());
+            let ids: Vec<String> = llmtrim::reroute::catalog::models_for(p, &tiers)
                 .into_iter()
                 .map(|e| e.id)
                 .collect();
@@ -1443,6 +1496,8 @@ fn run_sub(action: SubCmd) -> Result<()> {
                 };
                 let out = serde_json::json!({
                     "provider": active.map(|p| p.as_str()),
+                    // Cosmetic annotation only; `provider` stays canonical for machine callers.
+                    "custom_label": cfg.sub_custom.as_ref().and_then(|c| c.display_label()),
                     "mode": if cfg.sub_fallback { "fallback" } else { "always" },
                     "chain": cfg.sub_chain,
                     "effort": cfg.sub_effort,
@@ -1454,6 +1509,7 @@ fn run_sub(action: SubCmd) -> Result<()> {
                         "kimi": llmtrim::reroute::auth::auth_status_json(SubProvider::Kimi),
                         "grok": llmtrim::reroute::auth::auth_status_json(SubProvider::Grok),
                         "minimax": llmtrim::reroute::auth::auth_status_json(SubProvider::Minimax),
+                        "custom": llmtrim::reroute::auth::auth_status_json(SubProvider::Custom),
                     },
                 });
                 println!("{}", serde_json::to_string_pretty(&out)?);
@@ -1462,9 +1518,15 @@ fn run_sub(action: SubCmd) -> Result<()> {
             match active {
                 None => println!("Reroute: off"),
                 Some(p) => {
+                    // Custom carries an optional cosmetic label so a reader sees what is on the
+                    // other end; the routing key stays `custom` everywhere it matters.
+                    let name = match (p, cfg.sub_custom.as_ref().and_then(|c| c.display_label())) {
+                        (SubProvider::Custom, Some(label)) => format!("custom [{label}]"),
+                        _ => p.as_str().to_string(),
+                    };
                     println!(
                         "Reroute: {} ({})",
-                        p.as_str(),
+                        name,
                         if cfg.sub_fallback {
                             "fallback"
                         } else {
@@ -1524,12 +1586,68 @@ fn run_sub(action: SubCmd) -> Result<()> {
                         SubProvider::Minimax => {
                             println!("  all tiers -> {}", llmtrim::reroute::MINIMAX_MODEL);
                         }
+                        SubProvider::Custom => {
+                            if let Some(label) =
+                                cfg.sub_custom.as_ref().and_then(|c| c.display_label())
+                            {
+                                println!("  label    -> {label}");
+                            }
+                            match llmtrim::reroute::custom::configured() {
+                                Some(e) => {
+                                    println!(
+                                        "  endpoint -> {}://{}{} ({})",
+                                        e.scheme,
+                                        e.authority,
+                                        e.path,
+                                        e.format.as_str()
+                                    );
+                                }
+                                // `configured()` is only populated inside the daemon, so the CLI
+                                // reads the same config the daemon validates and reports what it
+                                // would resolve to.
+                                None => match llmtrim::reroute::custom::endpoint(
+                                    llmtrim_core::config::RuntimeConfig::get()
+                                        .sub_custom
+                                        .as_ref(),
+                                    None,
+                                    |_| false,
+                                ) {
+                                    Ok(e) => println!(
+                                        "  endpoint -> {}://{}{} ({})",
+                                        e.scheme,
+                                        e.authority,
+                                        e.path,
+                                        e.format.as_str()
+                                    ),
+                                    Err(err) => println!("  endpoint -> NOT USABLE: {err}"),
+                                },
+                            }
+                            for t in Tier::ALL {
+                                if let Some(model) = cfg.sub_tiers.get(t.as_str()) {
+                                    println!("  {:<7} -> {model}", t.as_str());
+                                }
+                            }
+                            // Free-form model→model overrides, same as the Codex arm.
+                            let tier_keys: [&str; 4] = Tier::ALL.map(|t| t.as_str());
+                            for (from, to) in &cfg.sub_tiers {
+                                if !tier_keys.contains(&from.as_str()) {
+                                    println!("  {from} -> {to}");
+                                }
+                            }
+                        }
                         _ => println!("  (unknown provider)"),
                     }
                     // Auth is what makes reroute actually work — surface it here, not just in JSON.
                     let auth = llmtrim::reroute::auth::auth_status_json(p);
                     if auth["logged_in"].as_bool().unwrap_or(false) {
                         println!("  auth: logged in");
+                    } else if p == SubProvider::Custom {
+                        // Custom is the one provider where no credential is a valid setup, so
+                        // "NOT logged in" would read as broken when it is exactly what the user
+                        // configured.
+                        println!(
+                            "  auth: no credential stored (requests are sent without an Authorization header)"
+                        );
                     } else {
                         println!(
                             "  auth: NOT logged in — run `llmtrim sub auth {} login`",
@@ -3279,6 +3397,31 @@ fn run_monitor(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(feature = "intercept")]
+    #[test]
+    fn custom_can_restart_without_a_key_but_not_with_corrupt_auth_state() {
+        use llmtrim::reroute::SubProvider;
+        assert!(reroute_auth_ready(SubProvider::Custom, false, true));
+        assert!(!reroute_auth_ready(SubProvider::Custom, false, false));
+        for provider in [
+            SubProvider::Codex,
+            SubProvider::Kimi,
+            SubProvider::Grok,
+            SubProvider::Minimax,
+        ] {
+            assert!(
+                !reroute_auth_ready(provider, false, true),
+                "{}",
+                provider.as_str()
+            );
+            assert!(
+                reroute_auth_ready(provider, true, true),
+                "{}",
+                provider.as_str()
+            );
+        }
+    }
 
     // `--watch` is a deprecated no-op, but it must still parse: removing it outright would
     // break existing `llmtrim status --watch` scripts and aliases.
