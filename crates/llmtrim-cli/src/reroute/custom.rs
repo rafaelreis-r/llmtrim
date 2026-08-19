@@ -563,6 +563,83 @@ mod tests {
         assert!(!chat.iter().any(|(k, _)| k == "anthropic-version"));
     }
 
+    /// End-to-end assembly through the real dispatch: a configured endpoint plus an intercepted
+    /// Anthropic body must produce the exact upstream request the serve layer will send.
+    ///
+    /// Deliberately the only test that touches the process-wide `CONFIGURED` slot, so it cannot
+    /// race the pure tests above under the default parallel test runner.
+    #[test]
+    fn a_configured_endpoint_assembles_a_complete_upstream_request() {
+        use crate::reroute::{SubProvider, auth::TokenSet, build_upstream};
+
+        let cfg = raw(
+            "http://127.0.0.1:8765/v1/messages",
+            "anthropic",
+            "my-local-model",
+        );
+        let e = endpoint(Some(&cfg), Some(43117), nothing_intercepted).expect("valid");
+        set_configured(Some(e));
+
+        // The shape the config reader produces: every tier filled from `sub.custom.model`, with
+        // the user's explicit haiku override left intact.
+        let tiers: std::collections::BTreeMap<String, String> = [
+            ("opus".to_string(), "my-local-model".to_string()),
+            ("sonnet".to_string(), "my-local-model".to_string()),
+            ("fable".to_string(), "my-local-model".to_string()),
+            ("haiku".to_string(), "my-small-model".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let token = TokenSet {
+            access: String::new(), // no credential configured
+            account_id: None,
+        };
+
+        let up = build_upstream(
+            SubProvider::Custom,
+            &sample_anthropic(),
+            &tiers,
+            &token,
+            None,
+        )
+        .expect("build");
+
+        // Scheme, port, and path all survive into the URL the serve layer builds.
+        assert_eq!(up.url(), "http://127.0.0.1:8765/v1/messages");
+        assert_eq!(up.provider, SubProvider::Custom);
+        // The body's `claude-sonnet-5` resolved through the mapping, never reaching upstream.
+        assert_eq!(up.model, "my-local-model");
+        let body: serde_json::Value = serde_json::from_slice(&up.body).expect("json body");
+        assert_eq!(body["model"], "my-local-model");
+        assert_ne!(body["model"], "claude-sonnet-5");
+        assert_eq!(body["stream"], true);
+        // Passthrough kept the cache-bearing fields.
+        assert_eq!(body["thinking"]["type"], "enabled");
+        // No credential configured: no Authorization header at all.
+        assert!(!up.headers.iter().any(|(k, _)| k == "authorization"));
+        assert!(up.headers.iter().any(|(k, _)| k == "anthropic-version"));
+
+        // A Haiku turn takes the tier override rather than the sole model.
+        let mut haiku_body = sample_anthropic();
+        haiku_body["model"] = serde_json::Value::String("claude-haiku-4-5".into());
+        let up =
+            build_upstream(SubProvider::Custom, &haiku_body, &tiers, &token, None).expect("build");
+        assert_eq!(up.model, "my-small-model");
+
+        set_configured(None);
+        // With no endpoint configured, the dispatch refuses rather than guessing a destination.
+        assert!(
+            build_upstream(
+                SubProvider::Custom,
+                &sample_anthropic(),
+                &tiers,
+                &token,
+                None
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn format_round_trips_and_rejects_unknown() {
         assert_eq!(Format::parse("anthropic"), Some(Format::Anthropic));

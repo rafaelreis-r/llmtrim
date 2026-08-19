@@ -485,7 +485,14 @@ pub fn resolve_model(
         {
             return m.clone();
         }
-        return overrides.values().next().cloned().unwrap_or_default();
+        // A hand-edited config can leave a tier unmapped. Fall back to `sonnet` like the Codex and
+        // Grok arms do, rather than to whichever key sorts first, which would make the choice
+        // depend on the alphabet. Empty means unconfigured, which the dispatch reports by key.
+        return overrides
+            .get(Tier::Sonnet.as_str())
+            .or_else(|| overrides.values().next())
+            .cloned()
+            .unwrap_or_default();
     }
     let key = base.to_ascii_lowercase();
     // 1. Exact-id override (only if it is a model this provider can actually serve — a window

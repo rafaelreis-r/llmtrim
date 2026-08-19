@@ -1591,6 +1591,13 @@ fn run_sub(action: SubCmd) -> Result<()> {
                     let auth = llmtrim::reroute::auth::auth_status_json(p);
                     if auth["logged_in"].as_bool().unwrap_or(false) {
                         println!("  auth: logged in");
+                    } else if p == SubProvider::Custom {
+                        // Custom is the one provider where no credential is a valid setup, so
+                        // "NOT logged in" would read as broken when it is exactly what the user
+                        // configured.
+                        println!(
+                            "  auth: no credential stored (requests are sent without an Authorization header)"
+                        );
                     } else {
                         println!(
                             "  auth: NOT logged in — run `llmtrim sub auth {} login`",

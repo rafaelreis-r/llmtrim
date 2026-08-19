@@ -326,7 +326,8 @@ llmtrim sub off
 `LLMTRIM_CUSTOM_BASE_URL` / `_FORMAT` / `_MODEL`:
 
 ```toml
-sub = "custom"
+[sub]
+active = "custom"          # the table form, since [sub.custom] below is a sub-table
 
 [sub.custom]
 base_url = "http://127.0.0.1:8765/v1/messages"  # http or https, any port
@@ -336,6 +337,9 @@ model    = "your-model-id"                       # llmtrim ships no catalog for 
 [sub.custom.tiers]                               # optional; unset tiers use `model`
 opus = "a-bigger-model"
 ```
+
+`llmtrim sub on custom` writes this for you. Note the `[sub]` table: the bare `sub = "custom"`
+string form other providers accept cannot coexist with a `[sub.custom]` sub-table in TOML.
 
 `format = "anthropic"` forwards the body near-verbatim, so `thinking` and `cache_control` survive
 and prompt caching survives the reroute. `format = "openai-chat"` translates to
