@@ -84,10 +84,6 @@ fn port_of(authority: &str) -> Option<u16> {
     after_host.rsplit_once(':')?.1.parse().ok()
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
-}
-
 /// Validate `[sub.custom]` into an [`Endpoint`].
 ///
 /// `listen_port` is llmtrim's own listener and `is_intercepted` reports whether a host is one
@@ -100,6 +96,30 @@ fn is_loopback_host(host: &str) -> bool {
 pub fn endpoint(
     raw: Option<&SubCustom>,
     listen_port: Option<u16>,
+    is_intercepted: impl Fn(&str) -> bool,
+) -> Result<Endpoint> {
+    endpoint_inner(raw, listen_port, None, is_intercepted)
+}
+
+/// [`endpoint`] with llmtrim's full listen address rather than just its port.
+///
+/// A daemon bound to a non-loopback address is reachable there too, so pointing the endpoint back
+/// at that exact address loops the same way `127.0.0.1` does. Known gap: with a wildcard bind
+/// (`0.0.0.0`) every local interface on that port is really llmtrim, and enumerating interfaces to
+/// catch them is more machinery than the case warrants — such an endpoint fails fast on the first
+/// turn instead of being caught here.
+pub fn endpoint_at(
+    raw: Option<&SubCustom>,
+    listen: Option<std::net::SocketAddr>,
+    is_intercepted: impl Fn(&str) -> bool,
+) -> Result<Endpoint> {
+    endpoint_inner(raw, listen.map(|a| a.port()), listen, is_intercepted)
+}
+
+fn endpoint_inner(
+    raw: Option<&SubCustom>,
+    listen_port: Option<u16>,
+    listen: Option<std::net::SocketAddr>,
     is_intercepted: impl Fn(&str) -> bool,
 ) -> Result<Endpoint> {
     let Some(raw) = raw else {
@@ -148,7 +168,12 @@ pub fn endpoint(
     }
 
     let host = host_of(authority);
-    if is_loopback_host(host) && port_of(authority) == listen_port && listen_port.is_some() {
+    let same_port = listen_port.is_some() && port_of(authority) == listen_port;
+    let is_own_bind_host = listen.is_some_and(|a| {
+        let ip = a.ip();
+        !ip.is_unspecified() && host == ip.to_string()
+    });
+    if same_port && (crate::transport::is_loopback_host(host) || is_own_bind_host) {
         bail!(
             "llmtrim: sub.custom.base_url `{base_url}` points at llmtrim's own listener — \
              the reroute would loop forever"
@@ -435,6 +460,26 @@ mod tests {
         // The guard must ban the self-reference, not the ordinary local-endpoint case.
         let cfg = raw("http://127.0.0.1:8765/v1/messages", "anthropic", "m");
         assert!(endpoint(Some(&cfg), Some(43117), nothing_intercepted).is_ok());
+    }
+
+    #[test]
+    fn an_endpoint_on_llmtrims_non_loopback_bind_is_rejected() {
+        // A daemon bound to a LAN address is still reachable at that address: pointing the
+        // endpoint back at it loops just as surely as 127.0.0.1 does.
+        let cfg = raw("http://192.168.1.228:43117/v1/messages", "anthropic", "m");
+        let listen: std::net::SocketAddr = "192.168.1.228:43117".parse().unwrap();
+        let err = endpoint_at(Some(&cfg), Some(listen), nothing_intercepted)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("loop"), "{err}");
+    }
+
+    #[test]
+    fn the_same_port_on_a_different_host_is_allowed() {
+        // Only llmtrim's own address loops; another machine on the same port is a real endpoint.
+        let cfg = raw("http://192.168.1.99:43117/v1/messages", "anthropic", "m");
+        let listen: std::net::SocketAddr = "192.168.1.228:43117".parse().unwrap();
+        assert!(endpoint_at(Some(&cfg), Some(listen), nothing_intercepted).is_ok());
     }
 
     #[test]

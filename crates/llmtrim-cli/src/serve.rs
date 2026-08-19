@@ -5408,13 +5408,22 @@ mod imp {
                 }
                 // `custom` carries its endpoint in config rather than in constants, so validate it
                 // once here and publish the result. This is the only layer that knows llmtrim's
-                // own listen port and which hosts it intercepts, both of which the loop guard
+                // own listen address and which hosts it intercepts, both of which the loop guard
                 // needs. A bad endpoint disables the reroute with the offending key named, rather
                 // than failing opaquely mid-turn.
-                if parsed == Some(crate::reroute::SubProvider::Custom) {
-                    match crate::reroute::custom::endpoint(
+                //
+                // The fallback chain is checked too, not just the active provider: `custom` can
+                // appear only in `sub.chain`, and without publishing the endpoint here the first
+                // fallback turn would fail with "no endpoint configured" instead of routing.
+                let custom_active = parsed == Some(crate::reroute::SubProvider::Custom);
+                let custom_in_chain = RuntimeConfig::get()
+                    .sub_chain
+                    .iter()
+                    .any(|p| crate::reroute::SubProvider::parse(p) == Some(crate::reroute::SubProvider::Custom));
+                if custom_active || custom_in_chain {
+                    match crate::reroute::custom::endpoint_at(
                         RuntimeConfig::get().sub_custom.as_ref(),
-                        Some(port),
+                        Some(addr),
                         |host| provider_for_host(host).is_some(),
                     ) {
                         Ok(endpoint) => {
@@ -5428,9 +5437,15 @@ mod imp {
                             crate::reroute::custom::set_configured(Some(endpoint));
                         }
                         Err(e) => {
-                            eprintln!("llmtrim: {e} — reroute disabled");
                             crate::reroute::custom::set_configured(None);
-                            parsed = None;
+                            if custom_active {
+                                eprintln!("llmtrim: {e} — reroute disabled");
+                                parsed = None;
+                            } else {
+                                // Only a chain entry: the active provider still works, so this
+                                // narrows the fallback rather than disabling the reroute.
+                                eprintln!("llmtrim: {e} — dropped from the sub fallback chain");
+                            }
                         }
                     }
                 }
@@ -5448,6 +5463,14 @@ mod imp {
                             eprintln!(
                                 "llmtrim: unknown provider '{p}' in the sub fallback chain — ignored (expected codex|kimi|grok|minimax|custom)"
                             );
+                        }
+                        // A `custom` entry whose endpoint failed validation above was already
+                        // reported; keeping it in the chain would only defer the same failure to
+                        // the first fallback turn.
+                        if parsed == Some(crate::reroute::SubProvider::Custom)
+                            && crate::reroute::custom::configured().is_none()
+                        {
+                            return None;
                         }
                         parsed
                     })

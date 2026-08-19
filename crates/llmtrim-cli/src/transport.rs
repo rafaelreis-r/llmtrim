@@ -78,7 +78,7 @@ pub fn upstream_proxy_url(bind_addr: Option<std::net::SocketAddr>) -> Result<Opt
 /// technically loopback on Linux, but those addresses are an unguarded edge case here —
 /// the risk is low because corporate proxies never live on loopback ranges other than
 /// `127.0.0.1`, so a false-negative means a mis-typed proxy URL, not an exploit path.
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
