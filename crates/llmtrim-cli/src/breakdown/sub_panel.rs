@@ -29,17 +29,19 @@ pub enum RoutingPreset {
     AlwaysKimi,
     AlwaysGrok,
     AlwaysMinimax,
+    AlwaysCustom,
     /// Anthropic first; on failure, try the saved chain (or the last/active provider).
     Fallback,
 }
 
 impl RoutingPreset {
-    pub const ALL: [RoutingPreset; 6] = [
+    pub const ALL: [RoutingPreset; 7] = [
         RoutingPreset::Off,
         RoutingPreset::AlwaysCodex,
         RoutingPreset::AlwaysKimi,
         RoutingPreset::AlwaysGrok,
         RoutingPreset::AlwaysMinimax,
+        RoutingPreset::AlwaysCustom,
         RoutingPreset::Fallback,
     ];
 
@@ -50,6 +52,7 @@ impl RoutingPreset {
             RoutingPreset::AlwaysKimi => "Always → Kimi",
             RoutingPreset::AlwaysGrok => "Always → Grok",
             RoutingPreset::AlwaysMinimax => "Always → MiniMax",
+            RoutingPreset::AlwaysCustom => "Always → Custom",
             RoutingPreset::Fallback => "Fallback (Anthropic first)",
         }
     }
@@ -61,6 +64,7 @@ impl RoutingPreset {
             RoutingPreset::AlwaysKimi => "always/kimi",
             RoutingPreset::AlwaysGrok => "always/grok",
             RoutingPreset::AlwaysMinimax => "always/minimax",
+            RoutingPreset::AlwaysCustom => "always/custom",
             RoutingPreset::Fallback => "fallback",
         }
     }
@@ -71,6 +75,7 @@ impl RoutingPreset {
             RoutingPreset::AlwaysKimi => Some(SubProvider::Kimi),
             RoutingPreset::AlwaysGrok => Some(SubProvider::Grok),
             RoutingPreset::AlwaysMinimax => Some(SubProvider::Minimax),
+            RoutingPreset::AlwaysCustom => Some(SubProvider::Custom),
             RoutingPreset::Off | RoutingPreset::Fallback => None,
         }
     }
@@ -92,7 +97,7 @@ pub struct SubPanel {
     /// What is currently on disk / last applied.
     applied: RoutingPreset,
     /// Auth flags per provider (Codex, Kimi, Grok, MiniMax) — refreshed on enter/apply.
-    auth: [bool; 4],
+    auth: [bool; 5],
     /// Map editor: provider whose tiers we show (always the active always-provider, or
     /// the last re-enable target when in fallback/off).
     map_provider: SubProvider,
@@ -162,6 +167,7 @@ impl SubPanel {
             "kimi" => RoutingPreset::AlwaysKimi,
             "grok" => RoutingPreset::AlwaysGrok,
             "minimax" => RoutingPreset::AlwaysMinimax,
+            "custom" => RoutingPreset::AlwaysCustom,
             _ => RoutingPreset::Off,
         }
     }
@@ -173,6 +179,7 @@ impl SubPanel {
             SubProvider::Kimi => RoutingPreset::AlwaysKimi,
             SubProvider::Grok => RoutingPreset::AlwaysGrok,
             SubProvider::Minimax => RoutingPreset::AlwaysMinimax,
+            SubProvider::Custom => RoutingPreset::AlwaysCustom,
         };
         self.map_provider = provider;
         self.reload_map();
@@ -189,7 +196,8 @@ impl SubPanel {
         self.focus = Focus::Presets;
         self.applied = RoutingPreset::AlwaysCodex;
         self.selected = RoutingPreset::AlwaysCodex;
-        self.auth = [true, false, true, false]; // codex ✓ · kimi · · grok ✓ · minimax ·
+        // codex ✓ · kimi · · grok ✓ · minimax · · custom ·
+        self.auth = [true, false, true, false, false];
         self.map_provider = SubProvider::Codex;
         self.reload_map();
         self.map_dirty = false;
@@ -208,22 +216,25 @@ impl SubPanel {
             .unwrap_or(SubProvider::Codex)
     }
 
-    fn read_auth() -> [bool; 4] {
+    fn read_auth() -> [bool; 5] {
         [
             auth_ok(SubProvider::Codex),
             auth_ok(SubProvider::Kimi),
             auth_ok(SubProvider::Grok),
             auth_ok(SubProvider::Minimax),
+            auth_ok(SubProvider::Custom),
         ]
     }
 
     fn reload_map(&mut self) {
-        self.catalog = catalog::models_for(self.map_provider);
         let overrides = llmtrim_core::config::sub_tiers_for(self.map_provider.as_str());
+        self.catalog = catalog::models_for(self.map_provider, &overrides);
         let in_catalog = |id: &str| self.catalog.iter().any(|e| e.id == id);
         self.chosen = self.tiers.map(|t| match self.map_provider {
             SubProvider::Kimi => KIMI_MODEL.to_string(),
             SubProvider::Minimax => MINIMAX_MODEL.to_string(),
+            // The mapping is the catalog; the config reader pre-filled every tier.
+            SubProvider::Custom => overrides.get(t.as_str()).cloned().unwrap_or_default(),
             SubProvider::Codex => overrides
                 .get(t.as_str())
                 .filter(|m| in_catalog(m) || m.starts_with("gpt-"))
@@ -314,7 +325,8 @@ impl SubPanel {
             RoutingPreset::AlwaysCodex
             | RoutingPreset::AlwaysKimi
             | RoutingPreset::AlwaysGrok
-            | RoutingPreset::AlwaysMinimax => {
+            | RoutingPreset::AlwaysMinimax
+            | RoutingPreset::AlwaysCustom => {
                 let p = preset.always_provider().expect("always_* has provider");
                 // Mode first so a prior fallback config doesn't leave always-intent half-applied.
                 llmtrim_core::config::write_sub_mode(false)?;
@@ -513,6 +525,7 @@ impl SubPanel {
             (SubProvider::Kimi, self.auth[1]),
             (SubProvider::Grok, self.auth[2]),
             (SubProvider::Minimax, self.auth[3]),
+            (SubProvider::Custom, self.auth[4]),
         ];
         let mut auth_spans = vec![Span::styled(
             "Auth     ",
@@ -540,7 +553,8 @@ impl SubPanel {
             RoutingPreset::AlwaysCodex
             | RoutingPreset::AlwaysKimi
             | RoutingPreset::AlwaysGrok
-            | RoutingPreset::AlwaysMinimax => {
+            | RoutingPreset::AlwaysMinimax
+            | RoutingPreset::AlwaysCustom => {
                 "Always-on: dummy Anthropic token by default (connectors off). Restart Claude Code after apply."
             }
             RoutingPreset::Fallback => {
@@ -712,6 +726,16 @@ fn default_tier_map(p: SubProvider) -> BTreeMap<String, String> {
         SubProvider::Minimax => {
             for t in Tier::ALL {
                 map.insert(t.as_str().to_string(), MINIMAX_MODEL.to_string());
+            }
+        }
+        // No built-in preset exists for a user endpoint: the saved mapping is the only source,
+        // and the config reader already filled it from `sub.custom.model`.
+        SubProvider::Custom => {
+            let saved = llmtrim_core::config::sub_tiers_for("custom");
+            for t in Tier::ALL {
+                if let Some(m) = saved.get(t.as_str()) {
+                    map.insert(t.as_str().to_string(), m.clone());
+                }
             }
         }
     }

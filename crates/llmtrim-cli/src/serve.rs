@@ -2730,7 +2730,7 @@ mod imp {
                     model: rewrite.model.clone(),
                     client_model: client_model.clone(),
                     replay: Some(RerouteReplay {
-                        url: format!("https://{}{}", rewrite.host, rewrite.path),
+                        url: rewrite.url(),
                         headers: rewrite.headers.clone(),
                         body: Arc::new(sent_body.clone()),
                     }),
@@ -2741,7 +2741,7 @@ mod imp {
                 fallback: None,
                 compact: compact_current.map(|_| CompactAttempt {
                     candidates: compact_candidates,
-                    url: format!("https://{}{}", rewrite.host, rewrite.path),
+                    url: rewrite.url(),
                     headers: rewrite.headers.clone(),
                     original_body: Arc::new(bytes.to_vec()),
                     max_tokens,
@@ -2752,9 +2752,7 @@ mod imp {
             });
 
             // Retarget the request onto the provider host + path.
-            if let Ok(uri) =
-                format!("https://{}{}", rewrite.host, rewrite.path).parse::<hudsucker::hyper::Uri>()
-            {
+            if let Ok(uri) = rewrite.url().parse::<hudsucker::hyper::Uri>() {
                 parts.uri = uri;
             }
             // Strip the client's Anthropic auth + hop headers; hyper sets host/content-length.
@@ -3760,7 +3758,7 @@ mod imp {
                     sent_body = serialized;
                 }
             }
-            let url = format!("https://{}{}", rewrite.host, rewrite.path);
+            let url = rewrite.url();
             let headers = rewrite.headers.clone();
             let body = String::from_utf8_lossy(&sent_body).into_owned();
             let proxy = self.upstream_proxy.clone();

@@ -939,6 +939,10 @@ pub struct RuntimeConfig {
     /// fills any missing tier from the built-in default preset. File-only (the reroute mapping
     /// editor writes this table); there is no env form.
     pub sub_tiers: std::collections::BTreeMap<String, String>,
+    /// Raw `[sub.custom]` endpoint settings for the generic reroute provider (file keys
+    /// `base_url` / `format` / `model`, each overridable by `LLMTRIM_CUSTOM_*`). `None` when the
+    /// table is absent entirely. Validation belongs to the reroute layer, not this reader.
+    pub sub_custom: Option<SubCustom>,
     /// Optional proxy-side override of the Codex reasoning effort (`low`/`medium`/`high`/`xhigh`,
     /// or `none`/unset). When unset, the reroute honors the client's own per-turn effort (Claude
     /// Code sends `output_config.effort`); when set, this forces one effort on every rerouted
@@ -1060,6 +1064,7 @@ impl RuntimeConfig {
                 active.filter(|s| s != "off" && !s.is_empty())
             },
             sub_tiers: resolve_sub_tiers(&env, file),
+            sub_custom: resolve_sub_custom(&env, file),
             sub_fallback: resolve_sub_fallback(&env, file),
             sub_chain: resolve_sub_chain(&env, file),
             sub_effort: resolve_sub_effort(&env, file),
@@ -1119,7 +1124,57 @@ fn resolve_sub_provider(
     Some(s.trim().to_ascii_lowercase())
 }
 
+/// The raw `[sub.custom]` table: the endpoint URL, wire format, and sole model a user configured
+/// for [`SubProvider::Custom`]. Read verbatim and never validated here — resolution stays
+/// infallible like every other key, and the CLI's reroute layer reports a bad value with the
+/// offending key named (it is also the only layer that knows which hosts llmtrim intercepts).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubCustom {
+    /// Full endpoint URL: scheme, authority (with optional port), and path.
+    pub base_url: Option<String>,
+    /// Wire format spoken by that endpoint.
+    pub format: Option<String>,
+    /// Upstream model id sent for every tier that has no explicit override.
+    pub model: Option<String>,
+}
+
+/// Read `[sub.custom]`, with each key overridable by its `LLMTRIM_CUSTOM_*` env var. `None` when
+/// nothing configures the endpoint at all, so an unset custom provider stays distinguishable from
+/// a half-filled one (which the reroute layer rejects by name).
+fn resolve_sub_custom(
+    env: &impl Fn(&str) -> Option<String>,
+    file: Option<&toml::Value>,
+) -> Option<SubCustom> {
+    let from_file = |key: &str| {
+        file?
+            .get("sub")
+            .and_then(|v| v.get("custom"))
+            .and_then(|v| v.get(key))
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let pick = |env_key: &str, file_key: &str| {
+        env(env_key)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| from_file(file_key))
+    };
+    let custom = SubCustom {
+        base_url: pick("LLMTRIM_CUSTOM_BASE_URL", "base_url"),
+        format: pick("LLMTRIM_CUSTOM_FORMAT", "format"),
+        model: pick("LLMTRIM_CUSTOM_MODEL", "model"),
+    };
+    (custom != SubCustom::default()).then_some(custom)
+}
+
 /// The `[sub.<provider>.tiers]` overrides for the active provider (empty if none). Keys lowercased.
+///
+/// For `custom` only, every tier left unset is filled with the configured sole model. `custom` is
+/// the one provider whose model ids llmtrim cannot know, and `resolve_model` is a pure function
+/// with no config access, so this is where the user's single model reaches resolution (KTD9). An
+/// explicitly mapped tier always wins over the fill.
 fn resolve_sub_tiers(
     env: &impl Fn(&str) -> Option<String>,
     file: Option<&toml::Value>,
@@ -1127,8 +1182,20 @@ fn resolve_sub_tiers(
     let Some(provider) = resolve_sub_provider(env, file) else {
         return std::collections::BTreeMap::new();
     };
-    sub_tiers_from_file(file, &provider)
+    let mut tiers = sub_tiers_from_file(file, &provider);
+    if provider == "custom"
+        && let Some(model) = resolve_sub_custom(env, file).and_then(|c| c.model)
+    {
+        for tier in CLAUDE_TIERS {
+            tiers.entry((*tier).to_string()).or_insert(model.clone());
+        }
+    }
+    tiers
 }
+
+/// The Claude tiers a sub mapping can carry. Mirrors the reroute layer's `Tier::ALL`; kept here so
+/// the config layer can pre-fill a custom endpoint's mapping without depending on the CLI crate.
+const CLAUDE_TIERS: &[&str] = &["opus", "sonnet", "haiku", "fable"];
 
 /// Read `[sub.<provider>.tiers]` for a *specific* provider, independent of who is currently
 /// active. Used when a window `/sub on grok` overrides a global `sub = codex`: the request is
@@ -1143,7 +1210,18 @@ pub fn sub_tiers_for(provider: &str) -> std::collections::BTreeMap<String, Strin
         .filter(|p| p.exists())
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| toml::from_str::<toml::Value>(&s).ok());
-    sub_tiers_from_file(file.as_ref(), &provider)
+    let mut tiers = sub_tiers_from_file(file.as_ref(), &provider);
+    // Same sole-model fill as `resolve_sub_tiers` (KTD9): a window `/sub on custom` must map
+    // tiers the same way the globally-active custom provider does.
+    if provider == "custom" {
+        let env = |k: &str| std::env::var(k).ok();
+        if let Some(model) = resolve_sub_custom(&env, file.as_ref()).and_then(|c| c.model) {
+            for tier in CLAUDE_TIERS {
+                tiers.entry((*tier).to_string()).or_insert(model.clone());
+            }
+        }
+    }
+    tiers
 }
 
 fn sub_tiers_from_file(
@@ -1739,6 +1817,90 @@ mod tests {
         let tiers = resolve_sub_tiers(&no_env, Some(&file));
         assert_eq!(tiers.get("opus").map(String::as_str), Some("gpt-5.5"));
         assert_eq!(tiers.get("sonnet").map(String::as_str), Some("gpt-5.4"));
+    }
+
+    #[test]
+    fn custom_endpoint_reads_base_url_format_and_model() {
+        let file: toml::Value = toml::from_str(
+            "[sub]\nactive = \"custom\"\n[sub.custom]\nbase_url = \"http://127.0.0.1:8765/v1/messages\"\nformat = \"anthropic\"\nmodel = \"local-model\"\n",
+        )
+        .unwrap();
+        let no_env = |_: &str| None;
+        let raw = resolve_sub_custom(&no_env, Some(&file)).expect("custom table present");
+        assert_eq!(
+            raw.base_url.as_deref(),
+            Some("http://127.0.0.1:8765/v1/messages")
+        );
+        assert_eq!(raw.format.as_deref(), Some("anthropic"));
+        assert_eq!(raw.model.as_deref(), Some("local-model"));
+    }
+
+    #[test]
+    fn custom_endpoint_env_overrides_the_file() {
+        let file: toml::Value = toml::from_str(
+            "[sub]\nactive = \"custom\"\n[sub.custom]\nbase_url = \"http://127.0.0.1:1/x\"\nformat = \"anthropic\"\nmodel = \"from-file\"\n",
+        )
+        .unwrap();
+        let env = |k: &str| match k {
+            "LLMTRIM_CUSTOM_BASE_URL" => {
+                Some("https://gw.internal:8443/v1/chat/completions".into())
+            }
+            "LLMTRIM_CUSTOM_MODEL" => Some("from-env".into()),
+            _ => None,
+        };
+        let raw = resolve_sub_custom(&env, Some(&file)).expect("custom present");
+        assert_eq!(
+            raw.base_url.as_deref(),
+            Some("https://gw.internal:8443/v1/chat/completions")
+        );
+        assert_eq!(raw.model.as_deref(), Some("from-env"));
+        // Unset env key falls through to the file rather than blanking it.
+        assert_eq!(raw.format.as_deref(), Some("anthropic"));
+    }
+
+    #[test]
+    fn custom_endpoint_absent_when_nothing_configures_it() {
+        let file: toml::Value = toml::from_str("[sub]\nactive = \"codex\"\n").unwrap();
+        let no_env = |_: &str| None;
+        assert!(resolve_sub_custom(&no_env, Some(&file)).is_none());
+        assert!(resolve_sub_custom(&no_env, None).is_none());
+    }
+
+    #[test]
+    fn custom_tiers_are_filled_from_the_sole_model() {
+        // KTD9: resolve_model has no config access, so every unset tier is pre-filled here.
+        let file: toml::Value = toml::from_str(
+            "[sub]\nactive = \"custom\"\n[sub.custom]\nbase_url = \"http://127.0.0.1:8765/v1/messages\"\nformat = \"anthropic\"\nmodel = \"sole\"\n",
+        )
+        .unwrap();
+        let no_env = |_: &str| None;
+        let tiers = resolve_sub_tiers(&no_env, Some(&file));
+        for tier in ["opus", "sonnet", "haiku", "fable"] {
+            assert_eq!(tiers.get(tier).map(String::as_str), Some("sole"), "{tier}");
+        }
+    }
+
+    #[test]
+    fn an_explicit_custom_tier_survives_the_sole_model_fill() {
+        let file: toml::Value = toml::from_str(
+            "[sub]\nactive = \"custom\"\n[sub.custom]\nbase_url = \"http://127.0.0.1:8765/v1/messages\"\nformat = \"anthropic\"\nmodel = \"sole\"\n[sub.custom.tiers]\nopus = \"big\"\n",
+        )
+        .unwrap();
+        let no_env = |_: &str| None;
+        let tiers = resolve_sub_tiers(&no_env, Some(&file));
+        assert_eq!(tiers.get("opus").map(String::as_str), Some("big"));
+        assert_eq!(tiers.get("haiku").map(String::as_str), Some("sole"));
+    }
+
+    #[test]
+    fn the_sole_model_fill_does_not_touch_other_providers() {
+        let file: toml::Value =
+            toml::from_str("[sub]\nactive = \"codex\"\n[sub.codex.tiers]\nopus = \"gpt-5.5\"\n")
+                .unwrap();
+        let no_env = |_: &str| None;
+        let tiers = resolve_sub_tiers(&no_env, Some(&file));
+        assert_eq!(tiers.get("opus").map(String::as_str), Some("gpt-5.5"));
+        assert_eq!(tiers.get("haiku"), None, "codex tiers must stay sparse");
     }
 
     /// Coercing a legacy `sub` value into a `[sub]` table must not leak the old key's spacing

@@ -31,7 +31,7 @@ const DEFAULT_MAX_TOKENS: i64 = 64_000;
 /// `anthropic-*` headers, so the passthrough must re-assert one. Confirmed against a live call:
 /// `2023-06-01` returns 200 with thinking blocks and prompt caching working, and no `anthropic-beta`
 /// header is required.
-const ANTHROPIC_VERSION: &str = "2023-06-01";
+pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Headers to SET on the rewritten upstream request. `account_id` / `session_id` are unused:
 /// MiniMax keys on the Bearer token and the body carries its own cache breakpoints.

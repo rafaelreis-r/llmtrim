@@ -1390,7 +1390,10 @@ fn run_sub(action: SubCmd) -> Result<()> {
         }
         SubCmd::Models { provider, json } => {
             let p = parse(&provider)?;
-            let ids: Vec<String> = llmtrim::reroute::catalog::models_for(p)
+            // Custom has no built-in catalog: its mapping is the catalog, so pass the saved
+            // tier table. The other providers ignore it.
+            let tiers = llmtrim_core::config::sub_tiers_for(p.as_str());
+            let ids: Vec<String> = llmtrim::reroute::catalog::models_for(p, &tiers)
                 .into_iter()
                 .map(|e| e.id)
                 .collect();

@@ -106,6 +106,15 @@ pub fn get_token(provider: SubProvider) -> Result<TokenSet> {
                 account_id: None,
             })
         }
+        SubProvider::Custom => {
+            // The one provider where a missing credential is not an error: a user-run endpoint on
+            // loopback commonly needs no auth. An empty token makes the request layer omit the
+            // `Authorization` header entirely rather than send an empty bearer.
+            Ok(TokenSet {
+                access: read_custom().map(|s| s.key).unwrap_or_default(),
+                account_id: None,
+            })
+        }
     }
 }
 
@@ -193,6 +202,13 @@ struct MinimaxStored {
     key: String,
 }
 
+/// Custom-endpoint credential: whatever static key the user's endpoint expects, sent verbatim as
+/// the `Authorization: Bearer` value. Optional — an endpoint may need no auth at all.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CustomStored {
+    key: String,
+}
+
 // ---------------------------------------------------------------------------
 // Wire response shapes
 // ---------------------------------------------------------------------------
@@ -218,6 +234,7 @@ static CODEX_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 static KIMI_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 static GROK_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 static MINIMAX_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+static CUSTOM_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
 fn provider_lock(provider: SubProvider) -> &'static Mutex<()> {
     match provider {
@@ -225,6 +242,7 @@ fn provider_lock(provider: SubProvider) -> &'static Mutex<()> {
         SubProvider::Kimi => &KIMI_LOCK,
         SubProvider::Grok => &GROK_LOCK,
         SubProvider::Minimax => &MINIMAX_LOCK,
+        SubProvider::Custom => &CUSTOM_LOCK,
     }
 }
 
@@ -374,6 +392,14 @@ fn minimax_auth_path() -> Result<PathBuf> {
     Ok(minimax_dir()?.join("auth.json"))
 }
 
+fn custom_dir() -> Result<PathBuf> {
+    Ok(home_dir()?.join("custom"))
+}
+
+fn custom_auth_path() -> Result<PathBuf> {
+    Ok(custom_dir()?.join("auth.json"))
+}
+
 /// Create `dir` (recursively) and, on unix, tighten it to `0700`.
 fn ensure_dir(dir: &PathBuf) -> Result<()> {
     std::fs::create_dir_all(dir)
@@ -470,6 +496,19 @@ fn read_minimax() -> Result<MinimaxStored> {
 fn write_minimax(auth: &MinimaxStored) -> Result<()> {
     let path = minimax_auth_path()?;
     let json = serde_json::to_string_pretty(auth).context("failed to serialize MiniMax auth")?;
+    write_atomic(&path, &json)
+}
+
+fn read_custom() -> Result<CustomStored> {
+    let path = custom_auth_path()?;
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    serde_json::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))
+}
+
+fn write_custom(auth: &CustomStored) -> Result<()> {
+    let path = custom_auth_path()?;
+    let json = serde_json::to_string_pretty(auth).context("failed to serialize custom auth")?;
     write_atomic(&path, &json)
 }
 
@@ -886,6 +925,9 @@ pub fn auth_status_json(provider: super::SubProvider) -> serde_json::Value {
         SubProvider::Grok => read_grok().ok().map(|s| (s.expires, None)),
         // A static key never expires; report 0 (no expiry) when present.
         SubProvider::Minimax => read_minimax().ok().map(|_s| (0u64, None)),
+        // Custom may legitimately run without a credential, so "logged out" here means "no key
+        // stored", not "not usable".
+        SubProvider::Custom => read_custom().ok().map(|_s| (0u64, None)),
     };
     match stored {
         Some((expires, account_id)) => serde_json::json!({
@@ -985,6 +1027,63 @@ pub fn minimax_login() -> Result<()> {
 pub fn minimax_status() -> Result<()> {
     read_minimax().context("no MiniMax credentials stored")?;
     println!("MiniMax: logged in (static subscription key, no expiry)");
+    Ok(())
+}
+
+/// Store the static credential a custom endpoint expects. Prompts on stdin without echo, or reads
+/// `LLMTRIM_CUSTOM_KEY` for non-interactive setup. No network round-trip, and no format check:
+/// llmtrim has no idea what a user endpoint's keys look like.
+///
+/// Unlike every other provider, an empty entry is a valid outcome — it clears the stored key so
+/// the endpoint is called with no `Authorization` header, which is what a loopback endpoint
+/// usually wants. There is no terms-of-service warning here: the user is calling their own
+/// endpoint, not driving someone else's subscription through an unofficial client.
+pub fn custom_login() -> Result<()> {
+    let key = match std::env::var("LLMTRIM_CUSTOM_KEY") {
+        Ok(k) if !k.trim().is_empty() => k.trim().to_string(),
+        _ => {
+            println!(
+                "Paste the credential your custom endpoint expects, sent as `Authorization: \
+                 Bearer <key>`.\nLeave it empty if the endpoint needs no auth.\n"
+            );
+            print!("Key (hidden): ");
+            std::io::stdout().flush().ok();
+            read_secret_line()
+                .context("failed to read the custom endpoint key from stdin")?
+                .trim()
+                .to_string()
+        }
+    };
+
+    if key.is_empty() {
+        delete_if_exists(&custom_auth_path()?)?;
+        println!(
+            "No key stored: the custom endpoint will be called without an Authorization header."
+        );
+        return Ok(());
+    }
+
+    write_custom(&CustomStored { key })?;
+    println!(
+        "Custom endpoint credential saved to {}.",
+        custom_auth_path()?.display()
+    );
+    Ok(())
+}
+
+pub fn custom_status() -> Result<()> {
+    match read_custom() {
+        Ok(_) => println!("custom: credential stored (static key, no expiry)"),
+        Err(_) => println!(
+            "custom: no credential stored — requests are sent without an Authorization header"
+        ),
+    }
+    Ok(())
+}
+
+pub fn custom_logout() -> Result<()> {
+    delete_if_exists(&custom_auth_path()?)?;
+    println!("Custom endpoint credential deleted.");
     Ok(())
 }
 

@@ -172,6 +172,14 @@ fn proxy_host(url: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
+/// True when `url` targets a loopback host. A configured `upstream_proxy` exists for corporate
+/// egress and cannot reach a service on the caller's own machine, so a request to loopback must
+/// skip it. Reuses [`proxy_host`] and [`is_loopback_host`] rather than matching hosts a second
+/// way, so the two paths cannot drift apart.
+fn url_is_loopback(url: &str) -> bool {
+    proxy_host(url).is_some_and(is_loopback_host)
+}
+
 /// Build a `ureq::Proxy` from a URL string. Cheap; ureq 3 proxy construction just parses.
 fn make_proxy(url: &str) -> Result<ureq::Proxy> {
     ureq::Proxy::new(url).with_context(|| {
@@ -305,10 +313,11 @@ pub fn forward_post(
     body: &str,
     proxy_url: Option<&str>,
 ) -> Result<Upstream> {
-    // Suppress ambient HTTPS_PROXY (points at us) unless an explicit upstream proxy is set.
+    // Suppress ambient HTTPS_PROXY (points at us) unless an explicit upstream proxy is set. A
+    // loopback target skips the proxy too: a corporate egress proxy cannot route to this machine.
     let proxy = match proxy_url {
-        Some(u) => Some(make_proxy(u)?),
-        None => None,
+        Some(u) if !url_is_loopback(url) => Some(make_proxy(u)?),
+        _ => None,
     };
     let mut req = ureq::post(url)
         .config()
@@ -523,5 +532,22 @@ mod tests {
         assert_eq!(proxy_host("http://proxy.corp:3128"), Some("proxy.corp"));
         assert_eq!(proxy_host("http://proxy.corp/"), Some("proxy.corp"));
         assert_eq!(proxy_host("not-a-url"), None);
+    }
+
+    #[test]
+    fn loopback_targets_are_recognized() {
+        assert!(url_is_loopback("http://127.0.0.1:8765/v1/messages"));
+        assert!(url_is_loopback("http://localhost:8765/v1/messages"));
+        assert!(url_is_loopback("http://LOCALHOST/v1/messages"));
+        assert!(url_is_loopback("https://127.0.0.1/anthropic/v1/messages"));
+    }
+
+    #[test]
+    fn remote_targets_are_not_loopback() {
+        assert!(!url_is_loopback("https://api.anthropic.com/v1/messages"));
+        assert!(!url_is_loopback("https://llm.internal:8443/v1/messages"));
+        // A hostname that merely contains "localhost" is a different host.
+        assert!(!url_is_loopback("https://localhost.evil.test/v1/messages"));
+        assert!(!url_is_loopback("not-a-url"));
     }
 }

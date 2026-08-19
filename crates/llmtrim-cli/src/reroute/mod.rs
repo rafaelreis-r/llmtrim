@@ -17,6 +17,7 @@ pub mod catalog;
 pub mod codex;
 pub mod context_limit;
 pub mod continuation;
+pub mod custom;
 pub mod grok;
 pub mod kimi;
 pub mod minimax;
@@ -37,12 +38,26 @@ use serde_json::{Value, json};
 /// replaces the body with `body`, and applies `headers` (after stripping the client's Anthropic
 /// auth). `model` is the resolved upstream model (for the ledger + the response reducer).
 pub struct UpstreamRewrite {
+    /// URL scheme for the upstream request, `https` for every subscription backend llmtrim
+    /// ships. `custom` may resolve `http` so a user-run endpoint on loopback is reachable; every
+    /// call site must build its URL through [`UpstreamRewrite::url`] rather than hardcoding one.
+    pub scheme: String,
+    /// Authority, not a bare hostname: `custom` may carry `host:port`.
     pub host: String,
     pub path: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub model: String,
     pub provider: SubProvider,
+}
+
+impl UpstreamRewrite {
+    /// The absolute upstream URL. The single place scheme, authority, and path are joined, so a
+    /// non-443 or plaintext endpoint cannot be reachable on one path and silently reverted to
+    /// `https` on another (the replay and compact-retry paths build their own copies).
+    pub fn url(&self) -> String {
+        format!("{}://{}{}", self.scheme, self.host, self.path)
+    }
 }
 
 /// Translate an intercepted Anthropic `/v1/messages` body into a provider-targeted request, using
@@ -155,8 +170,39 @@ fn build_upstream_with_model(
                 minimax::request_headers(&token.access, token.account_id.as_deref(), session_id);
             (minimax::HOST, minimax::PATH, serde_json::to_vec(&b)?, h)
         }
+        // Custom is the one provider whose destination is not a compile-time constant, so it
+        // returns early with the configured scheme/authority/path instead of falling through to
+        // the shared `https://HOST + PATH` tail below.
+        SubProvider::Custom => {
+            let endpoint = custom::configured().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "llmtrim: `sub = \"custom\"` is active but no valid [sub.custom] endpoint is \
+                     configured — run `llmtrim sub status` for the specific key"
+                )
+            })?;
+            if model.is_empty() {
+                anyhow::bail!(
+                    "llmtrim: no upstream model resolved for the custom endpoint — set \
+                     sub.custom.model"
+                );
+            }
+            let b =
+                custom::build_request_body(endpoint.format, anthropic_body, &model, session_id)?;
+            let h = custom::request_headers(endpoint.format, &token.access);
+            return Ok(UpstreamRewrite {
+                scheme: endpoint.scheme.clone(),
+                host: endpoint.authority.clone(),
+                path: endpoint.path.clone(),
+                headers: h,
+                body: serde_json::to_vec(&b)?,
+                model,
+                provider,
+            });
+        }
     };
     Ok(UpstreamRewrite {
+        // Every shipped provider is a public host reached over TLS on the default port.
+        scheme: "https".to_string(),
         host: host.to_string(),
         path: path.to_string(),
         headers,
@@ -174,6 +220,7 @@ pub enum StreamReducer {
     Kimi(kimi::Reducer),
     Grok(grok::Reducer),
     Minimax(minimax::Reducer),
+    Custom(custom::Reducer),
 }
 
 impl StreamReducer {
@@ -183,6 +230,16 @@ impl StreamReducer {
             SubProvider::Kimi => StreamReducer::Kimi(kimi::Reducer::new(model)),
             SubProvider::Grok => StreamReducer::Grok(grok::Reducer::new(model)),
             SubProvider::Minimax => StreamReducer::Minimax(minimax::Reducer::new(model)),
+            // The configured format decides which reducer runs. If the endpoint went away between
+            // request and response, fall back to the Anthropic passthrough reducer: the request
+            // could not have been built without a configured endpoint, so this is unreachable in
+            // practice and only avoids a panic on a torn-down daemon.
+            SubProvider::Custom => {
+                let format = custom::configured()
+                    .map(|e| e.format)
+                    .unwrap_or(custom::Format::Anthropic);
+                StreamReducer::Custom(custom::Reducer::new(format, model))
+            }
         }
     }
 
@@ -192,6 +249,7 @@ impl StreamReducer {
             StreamReducer::Kimi(r) => r.push(chunk),
             StreamReducer::Grok(r) => r.push(chunk),
             StreamReducer::Minimax(r) => r.push(chunk),
+            StreamReducer::Custom(r) => r.push(chunk),
         }
     }
 
@@ -201,6 +259,7 @@ impl StreamReducer {
             StreamReducer::Kimi(r) => r.finish(),
             StreamReducer::Grok(r) => r.finish(),
             StreamReducer::Minimax(r) => r.finish(),
+            StreamReducer::Custom(r) => r.finish(),
         }
     }
 
@@ -210,7 +269,10 @@ impl StreamReducer {
     pub fn take_codex_output_items(&mut self) -> Vec<Value> {
         match self {
             StreamReducer::Codex(r) => r.take_output_items(),
-            StreamReducer::Kimi(_) | StreamReducer::Grok(_) | StreamReducer::Minimax(_) => vec![],
+            StreamReducer::Kimi(_)
+            | StreamReducer::Grok(_)
+            | StreamReducer::Minimax(_)
+            | StreamReducer::Custom(_) => vec![],
         }
     }
 }
@@ -275,6 +337,9 @@ pub enum SubProvider {
     Kimi,
     Grok,
     Minimax,
+    /// Generic user-configured endpoint: host, path, wire format, and credential all come from
+    /// `[sub.custom]` rather than compile-time constants.
+    Custom,
 }
 
 impl SubProvider {
@@ -286,6 +351,9 @@ impl SubProvider {
             "kimi" | "moonshot" => Some(SubProvider::Kimi),
             "grok" | "xai" | "x-ai" => Some(SubProvider::Grok),
             "minimax" | "mm" => Some(SubProvider::Minimax),
+            // No short alias on purpose: an abbreviation would collide with a future real
+            // provider whose name starts the same way.
+            "custom" => Some(SubProvider::Custom),
             _ => None,
         }
     }
@@ -296,6 +364,7 @@ impl SubProvider {
             SubProvider::Kimi => "kimi",
             SubProvider::Grok => "grok",
             SubProvider::Minimax => "minimax",
+            SubProvider::Custom => "custom",
         }
     }
 }
@@ -402,6 +471,22 @@ pub fn resolve_model(
     if provider == SubProvider::Minimax {
         return MINIMAX_MODEL.to_string();
     }
+    if provider == SubProvider::Custom {
+        // llmtrim ships no catalog for a user-run endpoint, so the mapping is the only source of
+        // truth. The config reader pre-fills every unset tier with `sub.custom.model` (KTD9), so
+        // an exact-id or tier hit is the normal path and an empty map means unconfigured — which
+        // the dispatch reports by key rather than sending a Claude id upstream.
+        let key = base.to_ascii_lowercase();
+        if let Some(m) = overrides.get(&key) {
+            return m.clone();
+        }
+        if let Some(tier) = classify_tier(&base)
+            && let Some(m) = overrides.get(tier.as_str())
+        {
+            return m.clone();
+        }
+        return overrides.values().next().cloned().unwrap_or_default();
+    }
     let key = base.to_ascii_lowercase();
     // 1. Exact-id override (only if it is a model this provider can actually serve — a window
     //    `/sub on grok` with global `sub = codex` must not apply `opus = "gpt-5.6-terra"`).
@@ -422,6 +507,8 @@ pub fn resolve_model(
             SubProvider::Grok => default_grok_tier_model(tier).to_string(),
             SubProvider::Kimi => KIMI_MODEL.to_string(),
             SubProvider::Minimax => MINIMAX_MODEL.to_string(),
+            // Custom has no built-in preset and returned above.
+            SubProvider::Custom => unreachable!("custom resolves from overrides earlier"),
         };
     }
     // 3. Not a Claude tier: pass through known provider ids; otherwise fall back to sonnet.
@@ -440,6 +527,8 @@ pub fn resolve_model(
             .unwrap_or_else(|| default_grok_tier_model(Tier::Sonnet).to_string()),
         SubProvider::Kimi => KIMI_MODEL.to_string(),
         SubProvider::Minimax => MINIMAX_MODEL.to_string(),
+        // Custom has no built-in preset and returned above.
+        SubProvider::Custom => unreachable!("custom resolves from overrides earlier"),
     }
 }
 
@@ -453,6 +542,9 @@ fn model_ok_for(provider: SubProvider, model: &str) -> bool {
         SubProvider::Minimax => {
             model == MINIMAX_MODEL || model.starts_with("MiniMax") || model.starts_with("minimax")
         }
+        // llmtrim cannot know a private endpoint's id space, and rejecting a valid id would
+        // strand a working config. Any non-empty id is accepted.
+        SubProvider::Custom => !model.is_empty(),
     }
 }
 
@@ -632,6 +724,24 @@ mod tests {
             resolve_model(SubProvider::Minimax, "claude-opus-4-8", &ov2),
             MINIMAX_MODEL
         );
+    }
+
+    #[test]
+    fn parse_accepts_custom_without_a_short_alias() {
+        assert_eq!(SubProvider::parse("custom"), Some(SubProvider::Custom));
+        assert_eq!(SubProvider::parse("  CUSTOM "), Some(SubProvider::Custom));
+        assert_eq!(SubProvider::as_str(SubProvider::Custom), "custom");
+        // No short alias: an abbreviation would collide with a future real provider name.
+        assert_eq!(SubProvider::parse("c"), None);
+        assert_eq!(SubProvider::parse("cust"), None);
+    }
+
+    #[test]
+    fn parse_still_rejects_unknown_values() {
+        // An unknown provider must never silently become Custom.
+        for unknown in ["cursor", "vllm", "localhost", "", "  "] {
+            assert_eq!(SubProvider::parse(unknown), None, "{unknown}");
+        }
     }
 
     #[test]
@@ -833,5 +943,71 @@ mod tests {
         assert!(!incoming_wants_priority_tier("gpt-5.4-mini"));
         // Grok ids also end in -fast; the helper reports true, but only the Codex path applies it.
         assert!(incoming_wants_priority_tier("grok-composer-2.5-fast"));
+    }
+
+    fn rewrite_at(scheme: &str, host: &str, path: &str) -> UpstreamRewrite {
+        UpstreamRewrite {
+            scheme: scheme.to_string(),
+            host: host.to_string(),
+            path: path.to_string(),
+            headers: vec![],
+            body: vec![],
+            model: "m".into(),
+            provider: SubProvider::Codex,
+        }
+    }
+
+    #[test]
+    fn url_reproduces_the_https_form_for_the_shipped_providers() {
+        // Every pre-existing provider is a public host on 443; the URL must be byte-identical to
+        // the `format!("https://{host}{path}")` the call sites used before the scheme existed.
+        for (host, path) in [
+            (codex::HOST, codex::PATH),
+            (kimi::HOST, kimi::PATH),
+            (grok::HOST, grok::PATH),
+            (minimax::HOST, minimax::PATH),
+        ] {
+            assert_eq!(
+                rewrite_at("https", host, path).url(),
+                format!("https://{host}{path}")
+            );
+        }
+    }
+
+    #[test]
+    fn url_carries_scheme_and_port_for_a_local_endpoint() {
+        assert_eq!(
+            rewrite_at("http", "127.0.0.1:8765", "/v1/messages").url(),
+            "http://127.0.0.1:8765/v1/messages"
+        );
+        assert_eq!(
+            rewrite_at("https", "llm.internal:8443", "/anthropic/v1/messages").url(),
+            "https://llm.internal:8443/anthropic/v1/messages"
+        );
+    }
+
+    #[test]
+    fn build_upstream_marks_the_shipped_providers_https() {
+        let token = auth::TokenSet {
+            access: "tok".into(),
+            account_id: None,
+        };
+        let body = serde_json::json!({"model": "claude-sonnet-5", "messages": []});
+        for provider in [
+            SubProvider::Codex,
+            SubProvider::Kimi,
+            SubProvider::Grok,
+            SubProvider::Minimax,
+        ] {
+            let up =
+                build_upstream(provider, &body, &BTreeMap::new(), &token, None).expect("build");
+            assert_eq!(
+                up.scheme,
+                "https",
+                "{} must stay on https",
+                up.provider.as_str()
+            );
+            assert!(up.url().starts_with("https://"));
+        }
     }
 }
