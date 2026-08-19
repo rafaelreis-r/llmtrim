@@ -1496,6 +1496,8 @@ fn run_sub(action: SubCmd) -> Result<()> {
                 };
                 let out = serde_json::json!({
                     "provider": active.map(|p| p.as_str()),
+                    // Cosmetic annotation only; `provider` stays canonical for machine callers.
+                    "custom_label": cfg.sub_custom.as_ref().and_then(|c| c.display_label()),
                     "mode": if cfg.sub_fallback { "fallback" } else { "always" },
                     "chain": cfg.sub_chain,
                     "effort": cfg.sub_effort,
@@ -1516,9 +1518,15 @@ fn run_sub(action: SubCmd) -> Result<()> {
             match active {
                 None => println!("Reroute: off"),
                 Some(p) => {
+                    // Custom carries an optional cosmetic label so a reader sees what is on the
+                    // other end; the routing key stays `custom` everywhere it matters.
+                    let name = match (p, cfg.sub_custom.as_ref().and_then(|c| c.display_label())) {
+                        (SubProvider::Custom, Some(label)) => format!("custom [{label}]"),
+                        _ => p.as_str().to_string(),
+                    };
                     println!(
                         "Reroute: {} ({})",
-                        p.as_str(),
+                        name,
                         if cfg.sub_fallback {
                             "fallback"
                         } else {
@@ -1579,6 +1587,11 @@ fn run_sub(action: SubCmd) -> Result<()> {
                             println!("  all tiers -> {}", llmtrim::reroute::MINIMAX_MODEL);
                         }
                         SubProvider::Custom => {
+                            if let Some(label) =
+                                cfg.sub_custom.as_ref().and_then(|c| c.display_label())
+                            {
+                                println!("  label    -> {label}");
+                            }
                             match llmtrim::reroute::custom::configured() {
                                 Some(e) => {
                                     println!(

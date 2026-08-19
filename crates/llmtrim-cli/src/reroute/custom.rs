@@ -525,6 +525,7 @@ mod tests {
             base_url: Some(base_url.to_string()),
             format: Some(format.to_string()),
             model: Some(model.to_string()),
+            label: None,
         }
     }
 
@@ -585,6 +586,7 @@ mod tests {
                     base_url: None,
                     format: Some("anthropic".into()),
                     model: Some("m".into()),
+                    label: None,
                 },
                 "sub.custom.base_url",
             ),
@@ -593,6 +595,7 @@ mod tests {
                     base_url: Some("http://127.0.0.1:8765/v1/messages".into()),
                     format: None,
                     model: Some("m".into()),
+                    label: None,
                 },
                 "sub.custom.format",
             ),
@@ -601,6 +604,7 @@ mod tests {
                     base_url: Some("http://127.0.0.1:8765/v1/messages".into()),
                     format: Some("anthropic".into()),
                     model: None,
+                    label: None,
                 },
                 "sub.custom.model",
             ),

@@ -333,10 +333,15 @@ active = "custom"          # the table form, since [sub.custom] below is a sub-t
 base_url = "http://127.0.0.1:8765/v1/messages"  # http/https; not llmtrim's own listener
 format   = "anthropic"                           # or "openai-chat"
 model    = "your-model-id"                       # llmtrim ships no catalog for your endpoint
+label    = "cursor"                              # optional; cosmetic name in `sub status`
 
 [sub.custom.tiers]                               # optional; unset tiers use `model`
 opus = "a-bigger-model"
 ```
+
+`label` (also `LLMTRIM_CUSTOM_LABEL`) is display only: `sub status` prints `custom [cursor]` so a
+reader sees what is on the other end. The routing key stays `custom` everywhere it matters — the
+config, `/sub on custom`, and the JSON `provider` field are unchanged.
 
 `llmtrim sub on custom` writes this for you. Note the `[sub]` table: the bare `sub = "custom"`
 string form other providers accept cannot coexist with a `[sub.custom]` sub-table in TOML.

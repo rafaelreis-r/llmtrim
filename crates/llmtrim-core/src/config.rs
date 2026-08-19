@@ -1136,6 +1136,30 @@ pub struct SubCustom {
     pub format: Option<String>,
     /// Upstream model id sent for every tier that has no explicit override.
     pub model: Option<String>,
+    /// Cosmetic name shown in human-facing output (`sub status`, the routing panel) in place of
+    /// the bare `custom`. Never a routing key: the provider stays `custom` in the config, the
+    /// slash command, and the JSON surface. Purely so a reader sees what is on the other end.
+    pub label: Option<String>,
+}
+
+impl SubCustom {
+    /// The configured display label, trimmed and non-empty, or `None`. Never a routing key —
+    /// callers use it only to annotate human-facing output next to the canonical `custom`.
+    pub fn display_label(&self) -> Option<&str> {
+        self.label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// The `[sub.custom].label` for the active config, if one is set. A thin wrapper so callers that
+/// only need the annotation do not thread the whole [`SubCustom`] through.
+pub fn custom_label() -> Option<String> {
+    RuntimeConfig::get()
+        .sub_custom
+        .as_ref()
+        .and_then(|c| c.display_label().map(str::to_string))
 }
 
 /// Read `[sub.custom]`, with each key overridable by its `LLMTRIM_CUSTOM_*` env var. `None` when
@@ -1165,6 +1189,7 @@ fn resolve_sub_custom(
         base_url: pick("LLMTRIM_CUSTOM_BASE_URL", "base_url"),
         format: pick("LLMTRIM_CUSTOM_FORMAT", "format"),
         model: pick("LLMTRIM_CUSTOM_MODEL", "model"),
+        label: pick("LLMTRIM_CUSTOM_LABEL", "label"),
     };
     (custom != SubCustom::default()).then_some(custom)
 }
@@ -1833,6 +1858,40 @@ mod tests {
         );
         assert_eq!(raw.format.as_deref(), Some("anthropic"));
         assert_eq!(raw.model.as_deref(), Some("local-model"));
+    }
+
+    #[test]
+    fn custom_label_is_optional_trimmed_and_env_overridable() {
+        // Absent by default: no label key, no annotation.
+        let bare: toml::Value = toml::from_str(
+            "[sub]\nactive = \"custom\"\n[sub.custom]\nbase_url = \"http://127.0.0.1:8765/v1/messages\"\nformat = \"anthropic\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        let no_env = |_: &str| None;
+        assert_eq!(
+            resolve_sub_custom(&no_env, Some(&bare))
+                .and_then(|c| c.display_label().map(str::to_string)),
+            None
+        );
+
+        // From file, trimmed.
+        let labelled: toml::Value = toml::from_str(
+            "[sub]\nactive = \"custom\"\n[sub.custom]\nbase_url = \"http://127.0.0.1:8765/v1/messages\"\nformat = \"anthropic\"\nmodel = \"m\"\nlabel = \"  cursor  \"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_sub_custom(&no_env, Some(&labelled))
+                .and_then(|c| c.display_label().map(str::to_string)),
+            Some("cursor".to_string())
+        );
+
+        // Env wins over the file.
+        let env = |k: &str| (k == "LLMTRIM_CUSTOM_LABEL").then(|| "from-env".to_string());
+        assert_eq!(
+            resolve_sub_custom(&env, Some(&labelled))
+                .and_then(|c| c.display_label().map(str::to_string)),
+            Some("from-env".to_string())
+        );
     }
 
     #[test]
