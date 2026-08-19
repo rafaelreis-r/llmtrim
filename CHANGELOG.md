@@ -11,15 +11,16 @@ All notable changes to this project are documented here. The format follows
 - **Generic reroute provider (`sub = "custom"`).** Point `/sub` at an HTTP endpoint you run
   instead of one of the four vendors llmtrim ships: a local model server, a company gateway, or
   anything speaking Anthropic `/v1/messages` or OpenAI chat-completions. Configure it with
-  `[sub.custom]`: `base_url` (http or https, any port, loopback included), `format`
+  `[sub.custom]`: `base_url` (http or https; loopback and non-default ports supported), `format`
   (`anthropic` or `openai-chat`), and `model`. Each is overridable by `LLMTRIM_CUSTOM_BASE_URL` /
   `_FORMAT` / `_MODEL`, plus an optional `[sub.custom.tiers]` mapping. `format = "anthropic"` is
   a near-identity passthrough, so `thinking` and `cache_control` survive and prompt caching
-  survives the reroute. A credential is optional (`llmtrim sub auth custom login`, or
+  survives the reroute. `openai-chat` fails closed on unrepresentable content blocks rather than
+  silently dropping context. A credential is optional (`llmtrim sub auth custom login`, or
   `LLMTRIM_CUSTOM_KEY`, stored at `~/.llmtrim/custom/auth.json`): with none configured, no
-  `Authorization` header is sent at all. A `base_url` aimed at llmtrim's own listener or at a
-  host llmtrim intercepts is rejected at start-up rather than served into a loop. llmtrim ships
-  no endpoint and starts no process for it.
+  `Authorization` header is sent. Malformed URLs, userinfo, self-loop destinations, and hosts
+  llmtrim intercepts are rejected before headers/body can be rewritten. llmtrim ships no endpoint
+  and starts no process for one.
 
 - **MiniMax subscription reroute (`sub = "minimax"`).** Route Claude Code through a MiniMax
   Token Plan (coding subscription) using MiniMax's Anthropic-native endpoint

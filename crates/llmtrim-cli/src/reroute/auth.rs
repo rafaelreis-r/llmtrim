@@ -107,11 +107,10 @@ pub fn get_token(provider: SubProvider) -> Result<TokenSet> {
             })
         }
         SubProvider::Custom => {
-            // The one provider where a missing credential is not an error: a user-run endpoint on
-            // loopback commonly needs no auth. An empty token makes the request layer omit the
-            // `Authorization` header entirely rather than send an empty bearer.
+            // Missing is intentional no-auth; corrupt/unreadable is a hard error so an endpoint
+            // never silently changes from authenticated to anonymous access.
             Ok(TokenSet {
-                access: read_custom().map(|s| s.key).unwrap_or_default(),
+                access: read_custom_optional()?.map(|s| s.key).unwrap_or_default(),
                 account_id: None,
             })
         }
@@ -499,11 +498,25 @@ fn write_minimax(auth: &MinimaxStored) -> Result<()> {
     write_atomic(&path, &json)
 }
 
+fn read_custom_at(path: &std::path::Path) -> Result<Option<CustomStored>> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("failed to read {}", path.display())),
+    };
+    serde_json::from_str(&raw)
+        .map(Some)
+        .with_context(|| format!("failed to parse {}", path.display()))
+}
+
+/// Missing means intentional no-auth. Every other read failure is an error: silently converting a
+/// corrupt or unreadable credential file into anonymous access changes the endpoint's trust mode.
+fn read_custom_optional() -> Result<Option<CustomStored>> {
+    read_custom_at(&custom_auth_path()?)
+}
+
 fn read_custom() -> Result<CustomStored> {
-    let path = custom_auth_path()?;
-    let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    serde_json::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))
+    read_custom_optional()?.context("no custom endpoint credential stored")
 }
 
 fn write_custom(auth: &CustomStored) -> Result<()> {
@@ -914,6 +927,15 @@ pub fn codex_status() -> Result<()> {
     Ok(())
 }
 
+/// Whether the provider has enough auth state to send a request. Custom is ready with either a
+/// valid stored key or no file at all; a corrupt/unreadable file is not equivalent to no-auth.
+pub fn auth_ready(provider: super::SubProvider) -> bool {
+    if provider == super::SubProvider::Custom {
+        return read_custom_optional().is_ok();
+    }
+    auth_status_json(provider)["logged_in"].as_bool() == Some(true)
+}
+
 /// Machine-readable login state for `provider`: `{ logged_in, expires_ms, account_id }`. Used by
 /// `auth status --json` and the tray so the UI can show connect/disconnect state without parsing
 /// the human status text. Never errors — a missing/invalid credential file reads as logged out.
@@ -1072,9 +1094,9 @@ pub fn custom_login() -> Result<()> {
 }
 
 pub fn custom_status() -> Result<()> {
-    match read_custom() {
-        Ok(_) => println!("custom: credential stored (static key, no expiry)"),
-        Err(_) => println!(
+    match read_custom_optional()? {
+        Some(_) => println!("custom: credential stored (static key, no expiry)"),
+        None => println!(
             "custom: no credential stored — requests are sent without an Authorization header"
         ),
     }
@@ -1973,6 +1995,41 @@ mod tests {
         let parsed: KimiStored = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.scope, None);
         assert_eq!(parsed.user_id, None);
+    }
+
+    fn custom_auth_test_path(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "llmtrim-custom-auth-{tag}-{}-{nanos}.json",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn missing_custom_auth_is_intentional_no_auth() {
+        let path = custom_auth_test_path("missing");
+        assert!(read_custom_at(&path).unwrap().is_none());
+    }
+
+    #[test]
+    fn corrupt_custom_auth_fails_closed_instead_of_becoming_anonymous() {
+        let path = custom_auth_test_path("corrupt");
+        std::fs::write(&path, "not-json").unwrap();
+        let err = read_custom_at(&path).unwrap_err().to_string();
+        assert!(err.contains("failed to parse"), "{err}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn valid_custom_auth_round_trips() {
+        let path = custom_auth_test_path("valid");
+        std::fs::write(&path, r#"{"key":"secret"}"#).unwrap();
+        let stored = read_custom_at(&path).unwrap().expect("credential");
+        assert_eq!(stored.key, "secret");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -330,7 +330,7 @@ llmtrim sub off
 active = "custom"          # the table form, since [sub.custom] below is a sub-table
 
 [sub.custom]
-base_url = "http://127.0.0.1:8765/v1/messages"  # http or https, any port
+base_url = "http://127.0.0.1:8765/v1/messages"  # http/https; not llmtrim's own listener
 format   = "anthropic"                           # or "openai-chat"
 model    = "your-model-id"                       # llmtrim ships no catalog for your endpoint
 
@@ -343,10 +343,12 @@ string form other providers accept cannot coexist with a `[sub.custom]` sub-tabl
 
 `format = "anthropic"` forwards the body near-verbatim, so `thinking` and `cache_control` survive
 and prompt caching survives the reroute. `format = "openai-chat"` translates to
-`/v1/chat/completions`, which cannot preserve the cache. A credential is optional:
-`llmtrim sub auth custom login` stores one, and leaving it empty sends no `Authorization` header
-at all. A `base_url` pointing at llmtrim's own listener, or at a host llmtrim intercepts, is
-rejected at start-up rather than served into a loop.
+`/v1/chat/completions`; it omits thinking history, cannot preserve the cache, and fails with a clear
+error when a content block has no faithful chat-completions representation instead of silently
+dropping it. A credential is optional: `llmtrim sub auth custom login` stores one, and leaving it
+empty sends no `Authorization` header at all. A `base_url` containing userinfo, pointing at
+llmtrim's own listener, or naming a host llmtrim intercepts is rejected at start-up. Under a
+wildcard llmtrim bind, any custom endpoint on that same port is rejected conservatively.
 
 Interactive: `llmtrim status` → tab **4 Sub** (or `llmtrim sub setup`) — cycle routing
 presets with ←/→, Enter to apply, `e` to edit the tier→model map.

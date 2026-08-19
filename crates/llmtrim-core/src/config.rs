@@ -2202,6 +2202,32 @@ mod tests {
     }
 
     #[test]
+    fn enabling_custom_preserves_endpoint_format_model_and_tiers() {
+        let dir =
+            std::env::temp_dir().join(format!("llmtrim-sub-custom-enable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "[sub]\nactive = \"off\"\n[sub.custom]\nbase_url = \"http://127.0.0.1:8765/v1/messages\"\nformat = \"anthropic\"\nmodel = \"local-model\"\n[sub.custom.tiers]\nhaiku = \"small-model\"\n",
+        )
+        .unwrap();
+
+        enable_sub_at(&path, "custom").unwrap();
+        let file: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let custom = &file["sub"]["custom"];
+        assert_eq!(file["sub"]["active"].as_str(), Some("custom"));
+        assert_eq!(
+            custom["base_url"].as_str(),
+            Some("http://127.0.0.1:8765/v1/messages")
+        );
+        assert_eq!(custom["format"].as_str(), Some("anthropic"));
+        assert_eq!(custom["model"].as_str(), Some("local-model"));
+        assert_eq!(custom["tiers"]["haiku"].as_str(), Some("small-model"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn sub_reenable_none_when_never_enabled() {
         let dir = std::env::temp_dir().join(format!("llmtrim-sub-none-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

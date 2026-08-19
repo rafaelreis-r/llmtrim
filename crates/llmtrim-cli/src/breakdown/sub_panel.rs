@@ -694,9 +694,7 @@ impl Default for SubPanel {
 }
 
 fn auth_ok(p: SubProvider) -> bool {
-    crate::reroute::auth::auth_status_json(p)["logged_in"]
-        .as_bool()
-        .unwrap_or(false)
+    crate::reroute::auth::auth_ready(p)
 }
 
 fn default_tier_map(p: SubProvider) -> BTreeMap<String, String> {

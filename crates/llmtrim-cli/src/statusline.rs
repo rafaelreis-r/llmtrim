@@ -628,9 +628,15 @@ fn reroute_resolved_model(
     let sp = match provider {
         "codex" => SubProvider::Codex,
         "grok" => SubProvider::Grok,
+        // Custom is multi-model whenever the user maps tiers, so the resolved id carries real
+        // information the shortname does not. Kimi and MiniMax stay omitted above: they collapse
+        // every tier to one wire id.
+        "custom" => SubProvider::Custom,
         _ => return None,
     };
-    Some(crate::reroute::resolve_model(sp, incoming_model_id, tiers))
+    // An unconfigured custom endpoint resolves to an empty id; showing `→` with nothing after it
+    // is worse than falling back to the provider shortname.
+    Some(crate::reroute::resolve_model(sp, incoming_model_id, tiers)).filter(|m| !m.is_empty())
 }
 
 #[cfg(not(feature = "intercept"))]
@@ -2019,6 +2025,35 @@ mod tests {
         assert_eq!(l.resolved_model.as_deref(), Some("grok-4.6"));
         let out = render_line(&cc(72_000), &l, 0, true);
         assert!(out.contains("→grok-4.6"), "grok arrow shows model: {out}");
+    }
+
+    #[test]
+    fn custom_reroute_shows_the_configured_model_when_healthy() {
+        // Custom is multi-model whenever tiers are mapped, so the arrow must carry the resolved
+        // id rather than the bare shortname.
+        let tiers: std::collections::BTreeMap<String, String> =
+            [("opus".to_string(), "my-local-model".to_string())]
+                .into_iter()
+                .collect();
+        let mut l = led(Health::Healthy);
+        l.reroute = Some("custom".to_string());
+        l.resolved_model = reroute_resolved_model("custom", "claude-opus-4-8", &tiers);
+        assert_eq!(l.resolved_model.as_deref(), Some("my-local-model"));
+        let out = render_line(&cc(72_000), &l, 0, true);
+        assert!(out.contains("→my-local-model"), "custom arrow: {out}");
+    }
+
+    #[test]
+    fn custom_reroute_without_a_mapping_falls_back_to_the_shortname() {
+        // An unconfigured endpoint resolves to an empty id; "→" with nothing after it is worse
+        // than the shortname.
+        let tiers = std::collections::BTreeMap::new();
+        let mut l = led(Health::Healthy);
+        l.reroute = Some("custom".to_string());
+        l.resolved_model = reroute_resolved_model("custom", "claude-opus-4-8", &tiers);
+        assert!(l.resolved_model.is_none(), "empty id must not be shown");
+        let out = render_line(&cc(72_000), &l, 0, true);
+        assert!(out.contains("→custom"), "falls back to shortname: {out}");
     }
 
     fn ledger_row(sub: Option<&str>, model: Option<&str>) -> SessionLedgerRow {

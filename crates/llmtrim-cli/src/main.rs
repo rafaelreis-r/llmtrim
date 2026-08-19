@@ -827,11 +827,13 @@ fn window_sub_provider(requested: Option<&str>) -> Result<String> {
     };
     let provider =
         SubProvider::parse(&configured).context("configured subscription provider is invalid")?;
-    let logged_in = llmtrim::reroute::auth::auth_status_json(provider)
-        .get("logged_in")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    if !logged_in {
+    if !llmtrim::reroute::auth::auth_ready(provider) {
+        if provider == SubProvider::Custom {
+            bail!(
+                "custom credential state is unreadable or invalid — run \
+                 `llmtrim sub auth custom status`"
+            );
+        }
         bail!(
             "{} is not signed in — run `llmtrim sub auth {} login` first",
             provider.as_str(),
@@ -1008,15 +1010,34 @@ fn run_auth(provider: &str, action: AuthAction) -> Result<()> {
 // No non-intercept `run_auth` stub: auth is only dispatched from `run_sub`'s `Auth` arm, which is
 // itself `#[cfg(feature = "intercept")]`, so a non-intercept build never references it.
 
-/// Report that reroute is now on, nudging to sign in only when there's no stored token. Returns
-/// whether a token is present: when it isn't, the caller skips the daemon restart (routing can't
-/// work until sign-in, so applying it now is pointless).
+/// Whether enabling a provider should restart the daemon now. Custom is ready without a stored
+/// login only when its optional auth state is readable (missing file is valid; corrupt is not).
+#[cfg(feature = "intercept")]
+fn reroute_auth_ready(
+    p: llmtrim::reroute::SubProvider,
+    logged_in: bool,
+    auth_state_readable: bool,
+) -> bool {
+    logged_in || (p == llmtrim::reroute::SubProvider::Custom && auth_state_readable)
+}
+
+/// Report that reroute is now on. Returns whether the daemon should restart immediately. A custom
+/// endpoint is ready even with no stored credential; treating it as signed out left the running
+/// daemon on its old config until a manual `start --force`.
 #[cfg(feature = "intercept")]
 fn print_reroute_enabled(p: llmtrim::reroute::SubProvider) -> bool {
     let logged_in =
         llmtrim::reroute::auth::auth_status_json(p)["logged_in"].as_bool() == Some(true);
+    let ready = reroute_auth_ready(p, logged_in, llmtrim::reroute::auth::auth_ready(p));
     if logged_in {
         println!("Reroute enabled: {}.", p.as_str());
+    } else if ready {
+        println!("Reroute enabled: custom (no credential stored; requests omit Authorization).");
+    } else if p == llmtrim::reroute::SubProvider::Custom {
+        println!(
+            "Reroute saved, but the custom credential file is unreadable or invalid. \
+             Run `llmtrim sub auth custom status`."
+        );
     } else {
         println!(
             "Reroute enabled: {}. Sign in with `llmtrim sub auth {} login`, then \
@@ -1025,7 +1046,7 @@ fn print_reroute_enabled(p: llmtrim::reroute::SubProvider) -> bool {
             p.as_str()
         );
     }
-    logged_in
+    ready
 }
 
 /// Reconcile Claude Code's dummy Anthropic auth with `sub_skip_anthropic_login()`.
@@ -1251,7 +1272,7 @@ fn run_sub(action: SubCmd) -> Result<()> {
             provider,
             no_restart,
         } => {
-            let logged_in = match provider {
+            let ready = match provider {
                 // Explicit provider: (re)write the default preset, as `use` always has.
                 Some(provider) => {
                     let p = parse(&provider)?;
@@ -1282,7 +1303,23 @@ fn run_sub(action: SubCmd) -> Result<()> {
                         // SubProvider is non_exhaustive for semver; new backends need a map here.
                         _ => {}
                     }
-                    llmtrim_core::config::write_sub_mapping(p.as_str(), &map)?;
+                    if p == SubProvider::Custom {
+                        // Custom's provider table owns endpoint/format/model. The ordinary
+                        // `write_sub_mapping` path resets a provider table wholesale to `tiers`,
+                        // which would erase all three. Validate first, then change only `active`.
+                        let port = llmtrim::daemon::running()
+                            .map(|state| state.port)
+                            .unwrap_or(llmtrim::setup::DEFAULT_PORT);
+                        llmtrim::serve::validate_custom_config(
+                            llmtrim_core::config::RuntimeConfig::get()
+                                .sub_custom
+                                .as_ref(),
+                            port,
+                        )?;
+                        llmtrim_core::config::enable_sub(p.as_str())?;
+                    } else {
+                        llmtrim_core::config::write_sub_mapping(p.as_str(), &map)?;
+                    }
                     print_reroute_enabled(p)
                 }
                 // Bare `sub on`: restore the last provider, keeping its saved mapping.
@@ -1297,9 +1334,9 @@ fn run_sub(action: SubCmd) -> Result<()> {
                     print_reroute_enabled(p)
                 }
             };
-            // Claude auth-env sync always runs (independent of provider login). Daemon restart
-            // is still skipped when signed out — routing can't work until sign-in anyway.
-            if logged_in {
+            // Claude auth-env sync always runs. Restart only when the provider can route now;
+            // Custom may be ready without a stored key.
+            if ready {
                 apply_sub_change(no_restart);
             } else {
                 sync_claude_sub_auth();
@@ -3347,6 +3384,31 @@ fn run_monitor(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(feature = "intercept")]
+    #[test]
+    fn custom_can_restart_without_a_key_but_not_with_corrupt_auth_state() {
+        use llmtrim::reroute::SubProvider;
+        assert!(reroute_auth_ready(SubProvider::Custom, false, true));
+        assert!(!reroute_auth_ready(SubProvider::Custom, false, false));
+        for provider in [
+            SubProvider::Codex,
+            SubProvider::Kimi,
+            SubProvider::Grok,
+            SubProvider::Minimax,
+        ] {
+            assert!(
+                !reroute_auth_ready(provider, false, true),
+                "{}",
+                provider.as_str()
+            );
+            assert!(
+                reroute_auth_ready(provider, true, true),
+                "{}",
+                provider.as_str()
+            );
+        }
+    }
 
     // `--watch` is a deprecated no-op, but it must still parse: removing it outright would
     // break existing `llmtrim status --watch` scripts and aliases.

@@ -65,23 +65,34 @@ pub struct Endpoint {
     pub model: String,
 }
 
-/// Host portion of an authority, dropping any port. IPv6 literals keep their brackets stripped so
-/// the result compares against a plain host list.
-fn host_of(authority: &str) -> &str {
-    if let Some(rest) = authority.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or(rest);
-    }
-    authority.split(':').next().unwrap_or(authority)
+/// Host text normalized for comparisons. `hyper::Uri::host()` preserves IPv6 brackets on the
+/// version we use; loop/interception matchers store plain addresses.
+fn normalized_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
-/// Port portion of an authority, when one was given.
-fn port_of(authority: &str) -> Option<u16> {
-    let after_host = if authority.starts_with('[') {
-        authority.split(']').nth(1)?
+/// Parse an explicit authority port and reject an opaque/non-numeric one. `hyper::Uri` accepts
+/// `host:abc` as an authority but exposes no `port_u16`; sending it fails later in the connector.
+fn authority_port(authority: &str) -> Result<Option<u16>> {
+    let raw = if let Some(rest) = authority.strip_prefix('[') {
+        let (_, suffix) = rest.split_once(']').ok_or_else(|| {
+            anyhow::anyhow!("llmtrim: sub.custom.base_url has an unterminated IPv6 host")
+        })?;
+        suffix.strip_prefix(':')
     } else {
-        authority
+        authority.rsplit_once(':').map(|(_, port)| port)
     };
-    after_host.rsplit_once(':')?.1.parse().ok()
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        bail!("llmtrim: sub.custom.base_url has an empty port");
+    }
+    raw.parse::<u16>()
+        .map(Some)
+        .map_err(|_| anyhow::anyhow!("llmtrim: sub.custom.base_url port `{raw}` is not numeric"))
 }
 
 /// Validate `[sub.custom]` into an [`Endpoint`].
@@ -104,10 +115,9 @@ pub fn endpoint(
 /// [`endpoint`] with llmtrim's full listen address rather than just its port.
 ///
 /// A daemon bound to a non-loopback address is reachable there too, so pointing the endpoint back
-/// at that exact address loops the same way `127.0.0.1` does. Known gap: with a wildcard bind
-/// (`0.0.0.0`) every local interface on that port is really llmtrim, and enumerating interfaces to
-/// catch them is more machinery than the case warrants — such an endpoint fails fast on the first
-/// turn instead of being caught here.
+/// at that exact address loops the same way `127.0.0.1` does. Under a wildcard bind (`0.0.0.0` or
+/// `[::]`), every local interface on that port is llmtrim; because std has no portable interface
+/// enumeration, any same-port custom endpoint is rejected conservatively.
 pub fn endpoint_at(
     raw: Option<&SubCustom>,
     listen: Option<std::net::SocketAddr>,
@@ -140,40 +150,73 @@ fn endpoint_inner(
         );
     };
 
-    let Some((scheme, rest)) = base_url.split_once("://") else {
+    // Reject userinfo before parsing or echoing the URL: it can contain a plaintext credential.
+    // Credentials belong in ~/.llmtrim/custom/auth.json, and userinfo also obscures the real host
+    // from the loop guard.
+    if base_url
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest).contains('@'))
+        .unwrap_or(false)
+    {
         bail!(
-            "llmtrim: sub.custom.base_url `{base_url}` has no scheme — expected http:// or https://"
+            "llmtrim: sub.custom.base_url must not contain userinfo — store the key with \
+             `llmtrim sub auth custom login`"
         );
-    };
-    let scheme = scheme.to_ascii_lowercase();
+    }
+
+    // Parse the same URI type the hot path assigns to `parts.uri`. Manual `://` splitting accepted
+    // malformed authorities such as spaces; the later URI parse then failed, leaving the original
+    // Anthropic destination in place *after* custom headers/body had been applied. Fail closed here
+    // instead, before a credential can be attached to the wrong request.
+    let uri = base_url.parse::<hudsucker::hyper::Uri>().map_err(|e| {
+        anyhow::anyhow!("llmtrim: sub.custom.base_url `{base_url}` is not a valid HTTP URI: {e}")
+    })?;
+    let scheme = uri.scheme_str().unwrap_or_default().to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         bail!(
             "llmtrim: sub.custom.base_url scheme `{scheme}` is not supported — expected http or https"
         );
     }
-
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    if authority.is_empty() {
-        bail!("llmtrim: sub.custom.base_url `{base_url}` has no host");
-    }
-    // A query string or fragment on an endpoint URL is almost always a paste error, and carrying
-    // one would silently alter every rerouted request.
-    if path.contains('?') || path.contains('#') {
+    let authority = uri
+        .authority()
+        .ok_or_else(|| anyhow::anyhow!("llmtrim: sub.custom.base_url `{base_url}` has no host"))?;
+    let authority = authority.as_str();
+    // Credentials belong in ~/.llmtrim/custom/auth.json. URI userinfo would be printed in startup
+    // and status output, and it also obscures the real host from the loop guard.
+    if authority.contains('@') {
         bail!(
-            "llmtrim: sub.custom.base_url `{base_url}` must not carry a query string or fragment"
+            "llmtrim: sub.custom.base_url must not contain userinfo — store the key with \
+             `llmtrim sub auth custom login`"
         );
     }
+    let host = uri
+        .host()
+        .ok_or_else(|| anyhow::anyhow!("llmtrim: sub.custom.base_url `{base_url}` has no host"))?;
+    let host = normalized_host(host);
+    // An omitted port still resolves to the scheme default, so the loop guard must compare against
+    // that rather than treat "no port" as "cannot match llmtrim's listener".
+    let scheme_default_port = match scheme.as_str() {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    };
+    let effective_port = authority_port(authority)?.or(scheme_default_port);
+    if uri.query().is_some() {
+        bail!("llmtrim: sub.custom.base_url `{base_url}` must not carry a query string");
+    }
+    let path = uri.path();
+    let path = if path.is_empty() { "/" } else { path };
 
-    let host = host_of(authority);
-    let same_port = listen_port.is_some() && port_of(authority) == listen_port;
-    let is_own_bind_host = listen.is_some_and(|a| {
-        let ip = a.ip();
-        !ip.is_unspecified() && host == ip.to_string()
-    });
-    if same_port && (crate::transport::is_loopback_host(host) || is_own_bind_host) {
+    let same_port = listen_port.is_some() && effective_port == listen_port;
+    let bind_is_wildcard = listen.is_some_and(|a| a.ip().is_unspecified());
+    let is_own_bind_host =
+        listen.is_some_and(|a| !a.ip().is_unspecified() && host == a.ip().to_string());
+    // A wildcard listener owns every local interface on this port. std has no portable interface
+    // enumeration, so fail closed for *any* same-port custom endpoint under a wildcard bind. A
+    // remote endpoint on that exact port must use a non-wildcard llmtrim bind or a different port.
+    if same_port
+        && (crate::transport::is_loopback_host(host) || is_own_bind_host || bind_is_wildcard)
+    {
         bail!(
             "llmtrim: sub.custom.base_url `{base_url}` points at llmtrim's own listener — \
              the reroute would loop forever"
@@ -273,6 +316,142 @@ pub fn request_headers(format: Format, access_token: &str) -> Vec<(String, Strin
     headers
 }
 
+fn validate_image_source(source: Option<&serde_json::Value>, location: &str) -> Result<()> {
+    let source = source.ok_or_else(|| anyhow::anyhow!("{location}: image source is missing"))?;
+    match source.get("type").and_then(serde_json::Value::as_str) {
+        Some("base64")
+            if source
+                .get("data")
+                .and_then(serde_json::Value::as_str)
+                .is_some() =>
+        {
+            Ok(())
+        }
+        Some("url")
+            if source
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .is_some() =>
+        {
+            Ok(())
+        }
+        Some(kind) => bail!("{location}: unsupported or incomplete image source `{kind}`"),
+        None => bail!("{location}: image source type is missing"),
+    }
+}
+
+fn validate_tool_result_content(content: Option<&serde_json::Value>, location: &str) -> Result<()> {
+    match content {
+        Some(serde_json::Value::String(_)) | None => Ok(()),
+        Some(serde_json::Value::Array(blocks)) => {
+            for (index, block) in blocks.iter().enumerate() {
+                let nested = format!("{location}.content[{index}]");
+                match block.get("type").and_then(serde_json::Value::as_str) {
+                    Some("text")
+                        if block
+                            .get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some() => {}
+                    Some("image") => validate_image_source(block.get("source"), &nested)?,
+                    Some(kind) => {
+                        bail!("{nested}: unsupported content block `{kind}` for openai-chat")
+                    }
+                    None => bail!("{nested}: content block type is missing"),
+                }
+            }
+            Ok(())
+        }
+        Some(_) => bail!("{location}.content must be a string or block array"),
+    }
+}
+
+/// Verify every Anthropic message block has a faithful chat-completions representation. The Kimi
+/// translator intentionally ignores provider-specific and future block types; a generic endpoint
+/// must fail closed instead of silently losing context and producing an answer to a different
+/// conversation.
+fn validate_openai_chat_input(anthropic: &serde_json::Value) -> Result<()> {
+    let Some(messages) = anthropic
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(());
+    };
+    for (message_index, message) in messages.iter().enumerate() {
+        let role = message
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("messages[{message_index}].role is missing"))?;
+        if !matches!(role, "user" | "assistant") {
+            bail!("messages[{message_index}]: unsupported role `{role}` for openai-chat");
+        }
+        let Some(content) = message.get("content") else {
+            bail!("messages[{message_index}].content is missing");
+        };
+        if content.is_string() {
+            continue;
+        }
+        let blocks = content.as_array().ok_or_else(|| {
+            anyhow::anyhow!("messages[{message_index}].content must be a string or block array")
+        })?;
+        for (block_index, block) in blocks.iter().enumerate() {
+            let location = format!("messages[{message_index}].content[{block_index}]");
+            let kind = block
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("{location}: content block type is missing"))?;
+            match (role, kind) {
+                ("user", "text")
+                    if block
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some() => {}
+                ("user", "image") => validate_image_source(block.get("source"), &location)?,
+                ("user", "tool_result") => {
+                    if block
+                        .get("tool_use_id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none()
+                    {
+                        bail!("{location}: tool_result.tool_use_id is missing");
+                    }
+                    validate_tool_result_content(block.get("content"), &location)?;
+                }
+                ("assistant", "text")
+                    if block
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some() => {}
+                ("assistant", "thinking")
+                    if block
+                        .get("thinking")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some() => {}
+                // Encrypted/redacted thought carries no model-visible text and is intentionally
+                // omitted from chat history.
+                ("assistant", "redacted_thinking") => {}
+                ("assistant", "tool_use") => {
+                    if block
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none()
+                        || block
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .is_none()
+                    {
+                        bail!("{location}: tool_use id/name is missing");
+                    }
+                }
+                (_, supported) if matches!(supported, "text" | "thinking") => {
+                    bail!("{location}: incomplete `{supported}` content block")
+                }
+                _ => bail!("{location}: unsupported content block `{kind}` for openai-chat"),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Anthropic `/v1/messages` body -> the configured endpoint's request body.
 pub fn build_request_body(
     format: Format,
@@ -287,7 +466,23 @@ pub fn build_request_body(
             crate::reroute::minimax::build_request_body(anthropic, model, session_id)
         }
         Format::OpenAiChat => {
-            crate::reroute::kimi::build_chat_request_body(anthropic, model, session_id)
+            validate_openai_chat_input(anthropic)?;
+            let mut body =
+                crate::reroute::kimi::build_chat_request_body(anthropic, model, session_id)?;
+            // Kimi accepts `reasoning_content` on assistant history. It is not part of generic
+            // OpenAI chat-completions and strict endpoints reject it, so thoughts are omitted from
+            // custom chat history after validation rather than leaked as a Moonshot extension.
+            if let Some(messages) = body
+                .get_mut("messages")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for message in messages {
+                    if let Some(object) = message.as_object_mut() {
+                        object.remove("reasoning_content");
+                    }
+                }
+            }
+            Ok(body)
         }
     }
 }
@@ -456,6 +651,20 @@ mod tests {
     }
 
     #[test]
+    fn default_http_and_https_ports_still_participate_in_the_loop_guard() {
+        for (url, port) in [
+            ("http://127.0.0.1/v1/messages", 80),
+            ("https://localhost/v1/messages", 443),
+        ] {
+            let cfg = raw(url, "anthropic", "m");
+            let err = endpoint(Some(&cfg), Some(port), nothing_intercepted)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("loop"), "{url}: {err}");
+        }
+    }
+
+    #[test]
     fn a_loopback_endpoint_on_another_port_is_allowed() {
         // The guard must ban the self-reference, not the ordinary local-endpoint case.
         let cfg = raw("http://127.0.0.1:8765/v1/messages", "anthropic", "m");
@@ -505,13 +714,45 @@ mod tests {
     }
 
     #[test]
-    fn authority_parsing_handles_ports_and_ipv6() {
-        assert_eq!(host_of("127.0.0.1:8765"), "127.0.0.1");
-        assert_eq!(host_of("gw.internal"), "gw.internal");
-        assert_eq!(host_of("[::1]:8765"), "::1");
-        assert_eq!(port_of("127.0.0.1:8765"), Some(8765));
-        assert_eq!(port_of("gw.internal"), None);
-        assert_eq!(port_of("[::1]:8765"), Some(8765));
+    fn malformed_authorities_fail_before_the_hot_path_can_retain_anthropic() {
+        for bad in [
+            "http://bad host/v1/messages",
+            "http://host:abc/v1/messages",
+            "http://[::1/v1/messages",
+        ] {
+            let cfg = raw(bad, "anthropic", "m");
+            let err = endpoint(Some(&cfg), Some(43117), nothing_intercepted)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("sub.custom.base_url"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn userinfo_is_rejected_instead_of_logged_or_used_to_evade_the_loop_guard() {
+        let cfg = raw(
+            "http://user:secret@127.0.0.1:43117/v1/messages",
+            "anthropic",
+            "m",
+        );
+        let err = endpoint(Some(&cfg), Some(43117), nothing_intercepted)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("userinfo"), "{err}");
+        assert!(
+            !err.contains("secret"),
+            "credential must not appear in the error"
+        );
+    }
+
+    #[test]
+    fn wildcard_bind_rejects_any_same_port_endpoint() {
+        let cfg = raw("http://192.168.1.99:43117/v1/messages", "anthropic", "m");
+        let listen: std::net::SocketAddr = "0.0.0.0:43117".parse().unwrap();
+        let err = endpoint_at(Some(&cfg), Some(listen), nothing_intercepted)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("loop"), "{err}");
     }
 
     fn sample_anthropic() -> serde_json::Value {
@@ -563,6 +804,56 @@ mod tests {
                 "{moonshot_only} must not be sent to a generic endpoint"
             );
         }
+    }
+
+    #[test]
+    fn chat_body_drops_kimi_reasoning_content_from_assistant_history() {
+        let input = serde_json::json!({
+            "messages": [{
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "private chain"},
+                    {"type": "text", "text": "answer"}
+                ]
+            }]
+        });
+        let body = build_request_body(Format::OpenAiChat, &input, "m", None).unwrap();
+        let assistant = &body["messages"][0];
+        assert_eq!(assistant["content"], "answer");
+        assert!(assistant.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn chat_body_rejects_unknown_blocks_instead_of_silently_dropping_them() {
+        for (role, kind) in [
+            ("user", "document"),
+            ("user", "server_tool_result"),
+            ("assistant", "future_assistant_block"),
+        ] {
+            let input = serde_json::json!({
+                "messages": [{"role": role, "content": [{"type": kind}]}]
+            });
+            let err = build_request_body(Format::OpenAiChat, &input, "m", None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(kind), "{role}/{kind}: {err}");
+            assert!(err.contains("unsupported"), "{role}/{kind}: {err}");
+        }
+    }
+
+    #[test]
+    fn chat_body_accepts_redacted_thinking_as_an_intentional_omission() {
+        let input = serde_json::json!({
+            "messages": [{
+                "role": "assistant",
+                "content": [
+                    {"type": "redacted_thinking", "data": "encrypted"},
+                    {"type": "text", "text": "answer"}
+                ]
+            }]
+        });
+        let body = build_request_body(Format::OpenAiChat, &input, "m", None).unwrap();
+        assert_eq!(body["messages"][0]["content"], "answer");
     }
 
     #[test]
