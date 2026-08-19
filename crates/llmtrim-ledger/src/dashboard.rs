@@ -371,6 +371,7 @@ fn known_display_name(agent: &str) -> Option<&'static str> {
         "codex" => Some("Codex"),
         "grok" => Some("Grok"),
         "minimax" => Some("MiniMax"),
+        "custom" => Some("Custom"),
         "gemini" => Some("Gemini"),
         _ => None,
     }

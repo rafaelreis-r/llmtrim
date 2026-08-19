@@ -8,6 +8,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **Generic reroute provider (`sub = "custom"`).** Point `/sub` at an HTTP endpoint you run
+  instead of one of the four vendors llmtrim ships: a local model server, a company gateway, or
+  anything speaking Anthropic `/v1/messages` or OpenAI chat-completions. Configure it with
+  `[sub.custom]`: `base_url` (http or https, any port, loopback included), `format`
+  (`anthropic` or `openai-chat`), and `model`. Each is overridable by `LLMTRIM_CUSTOM_BASE_URL` /
+  `_FORMAT` / `_MODEL`, plus an optional `[sub.custom.tiers]` mapping. `format = "anthropic"` is
+  a near-identity passthrough, so `thinking` and `cache_control` survive and prompt caching
+  survives the reroute. A credential is optional (`llmtrim sub auth custom login`, or
+  `LLMTRIM_CUSTOM_KEY`, stored at `~/.llmtrim/custom/auth.json`): with none configured, no
+  `Authorization` header is sent at all. A `base_url` aimed at llmtrim's own listener or at a
+  host llmtrim intercepts is rejected at start-up rather than served into a loop. llmtrim ships
+  no endpoint and starts no process for it.
+
 - **MiniMax subscription reroute (`sub = "minimax"`).** Route Claude Code through a MiniMax
   Token Plan (coding subscription) using MiniMax's Anthropic-native endpoint
   (`api.minimax.io/anthropic/v1/messages`). Unlike the translating providers, this is a
@@ -17,6 +30,12 @@ All notable changes to this project are documented here. The format follows
   `~/.llmtrim/minimax/auth.json`. Enable with `llmtrim sub on minimax` or `/sub on minimax`.
 
 ### Changed
+
+- **Upstream requests carry a scheme.** `UpstreamRewrite` gained a `scheme` field and joins the
+  URL in one place, replacing four call sites that hardcoded `https://{host}{path}` (hot path,
+  replay, compact retry, and the fallback chain). This is what makes a non-443 or plaintext
+  endpoint reachable; the four shipped providers are unchanged. A loopback upstream now also
+  bypasses a configured `upstream_proxy`, which cannot route to the local machine.
 
 - **Grok flagship is `grok-4.6`.** Default Grok tier preset maps Opus/Sonnet/Fable to
   `grok-4.6` (replacing `grok-4.5`); Haiku stays on `grok-composer-2.5-fast`. The subscription

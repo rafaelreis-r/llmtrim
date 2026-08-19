@@ -5398,13 +5398,41 @@ mod imp {
                 // that still doesn't parse is a typo (`sub = "codexx"`): warn once at startup so a
                 // misconfigured opt-in doesn't silently run with reroute disabled.
                 let raw = RuntimeConfig::get().sub.as_deref();
-                let parsed = raw.and_then(crate::reroute::SubProvider::parse);
+                let mut parsed = raw.and_then(crate::reroute::SubProvider::parse);
                 if parsed.is_none()
                     && let Some(r) = raw
                 {
                     eprintln!(
-                        "llmtrim: unknown sub provider '{r}' — reroute disabled (expected codex|kimi|grok|minimax)"
+                        "llmtrim: unknown sub provider '{r}' — reroute disabled (expected codex|kimi|grok|minimax|custom)"
                     );
+                }
+                // `custom` carries its endpoint in config rather than in constants, so validate it
+                // once here and publish the result. This is the only layer that knows llmtrim's
+                // own listen port and which hosts it intercepts, both of which the loop guard
+                // needs. A bad endpoint disables the reroute with the offending key named, rather
+                // than failing opaquely mid-turn.
+                if parsed == Some(crate::reroute::SubProvider::Custom) {
+                    match crate::reroute::custom::endpoint(
+                        RuntimeConfig::get().sub_custom.as_ref(),
+                        Some(port),
+                        |host| provider_for_host(host).is_some(),
+                    ) {
+                        Ok(endpoint) => {
+                            eprintln!(
+                                "llmtrim: sub custom → {}://{}{} ({})",
+                                endpoint.scheme,
+                                endpoint.authority,
+                                endpoint.path,
+                                endpoint.format.as_str()
+                            );
+                            crate::reroute::custom::set_configured(Some(endpoint));
+                        }
+                        Err(e) => {
+                            eprintln!("llmtrim: {e} — reroute disabled");
+                            crate::reroute::custom::set_configured(None);
+                            parsed = None;
+                        }
+                    }
                 }
                 parsed
             },
@@ -5418,7 +5446,7 @@ mod imp {
                             // Silently dropping it would leave a typo'd chain quietly shorter than
                             // the user configured — and the fallback they think they have missing.
                             eprintln!(
-                                "llmtrim: unknown provider '{p}' in the sub fallback chain — ignored (expected codex|kimi|grok|minimax)"
+                                "llmtrim: unknown provider '{p}' in the sub fallback chain — ignored (expected codex|kimi|grok|minimax|custom)"
                             );
                         }
                         parsed

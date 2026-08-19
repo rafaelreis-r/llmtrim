@@ -51,7 +51,7 @@ Get started:
   update     Update to the latest release and refresh integrations
   ensure     Bring this machine to the recommended current state
   wrap       Launch an agent (claude, codex, …) routed through the interceptor
-  sub        Reroute Claude Code to another subscription's backend (codex|kimi|grok|minimax)
+  sub        Reroute Claude Code to another subscription's backend (codex|kimi|grok|minimax|custom)
   agents     Install routed Claude Code subagents (Grok, Codex/Terra, Kimi)
   tray       Open the desktop tray app (savings menu-bar / system-tray)
 
@@ -473,9 +473,9 @@ enum AgentsCmd {
 /// Subscription reroute: send Claude Code traffic to another subscription's backend.
 #[derive(Subcommand)]
 enum SubCmd {
-    /// Open the interactive tier→model mapping editor for a provider (codex|kimi|grok|minimax).
+    /// Open the interactive tier→model mapping editor for a provider (codex|kimi|grok|minimax|custom).
     Setup {
-        /// Provider to edit: codex|kimi|grok|minimax.
+        /// Provider to edit: codex|kimi|grok|minimax|custom.
         provider: String,
     },
     /// Enable reroute to a provider (writes `sub = <provider>` to the config).
@@ -484,7 +484,7 @@ enum SubCmd {
     /// are accepted aliases.
     #[command(visible_alias = "use", alias = "start")]
     On {
-        /// Provider to route to: codex|kimi|grok|minimax. Omit to re-enable the last provider used.
+        /// Provider to route to: codex|kimi|grok|minimax|custom. Omit to re-enable the last provider used.
         provider: Option<String>,
         /// Don't restart a running interceptor to apply the change (just print the hint).
         #[arg(long)]
@@ -528,7 +528,7 @@ enum SubCmd {
     /// Map one incoming model (a Claude tier `opus|sonnet|haiku|fable`, or an exact model id) to a
     /// provider model. Non-interactive form of `setup`, for scripts and the tray.
     Map {
-        /// Provider whose mapping to edit: codex|kimi|grok|minimax.
+        /// Provider whose mapping to edit: codex|kimi|grok|minimax|custom.
         provider: String,
         /// Incoming model or tier name to map from.
         from: String,
@@ -540,7 +540,7 @@ enum SubCmd {
     },
     /// Remove one mapping entry (falls back to the preset default for that model).
     Unmap {
-        /// Provider whose mapping to edit: codex|kimi|grok|minimax.
+        /// Provider whose mapping to edit: codex|kimi|grok|minimax|custom.
         provider: String,
         /// Incoming model or tier name to unmap.
         from: String,
@@ -550,7 +550,7 @@ enum SubCmd {
     },
     /// List the provider's candidate models (for autocompletion). `--json` for machine output.
     Models {
-        /// Provider: codex|kimi|grok|minimax.
+        /// Provider: codex|kimi|grok|minimax|custom.
         provider: String,
         /// Emit a JSON array of model ids.
         #[arg(long)]
@@ -564,7 +564,7 @@ enum SubCmd {
     },
     /// Sign in / out of a subscription (`llmtrim sub auth codex login`).
     Auth {
-        /// Provider: codex|kimi|grok|minimax.
+        /// Provider: codex|kimi|grok|minimax|custom.
         provider: String,
         #[command(subcommand)]
         action: AuthAction,
@@ -813,7 +813,7 @@ fn window_sub_provider(requested: Option<&str>) -> Result<String> {
     let configured = match requested {
         Some(raw) => {
             let p = SubProvider::parse(raw).ok_or_else(|| {
-                anyhow::anyhow!("unknown provider '{raw}' (codex|kimi|grok|minimax)")
+                anyhow::anyhow!("unknown provider '{raw}' (codex|kimi|grok|minimax|custom)")
             })?;
             p.as_str().to_string()
         }
@@ -822,7 +822,7 @@ fn window_sub_provider(requested: Option<&str>) -> Result<String> {
             .clone()
             .or_else(llmtrim_core::config::sub_reenable_provider)
             .context(
-                "no provider to re-enable — pass one (`/sub on grok`) or run `llmtrim sub on codex|kimi|grok|minimax` first",
+                "no provider to re-enable — pass one (`/sub on grok`) or run `llmtrim sub on codex|kimi|grok|minimax|custom` first",
             )?,
     };
     let provider =
@@ -945,7 +945,7 @@ fn run_window_sub(args: Vec<String>) -> Result<()> {
                     }
                     None => println!("This window follows the global subscription policy."),
                 },
-                _ => bail!("usage: /sub on [codex|kimi|grok|minimax] | off | status"),
+                _ => bail!("usage: /sub on [codex|kimi|grok|minimax|custom] | off | status"),
             }
         }
         _ => bail!("unknown window-sub action"),
@@ -960,7 +960,7 @@ fn main() {
     }
 }
 
-/// Handle `llmtrim <codex|kimi|grok|minimax> auth <action>`.
+/// Handle `llmtrim <codex|kimi|grok|minimax|custom> auth <action>`.
 #[cfg(feature = "intercept")]
 fn run_auth(provider: &str, action: AuthAction) -> Result<()> {
     use llmtrim::reroute::{SubProvider, auth};
@@ -993,7 +993,15 @@ fn run_auth(provider: &str, action: AuthAction) -> Result<()> {
         }
         ("minimax", AuthAction::Status { .. }) => auth::minimax_status(),
         ("minimax", AuthAction::Logout) => auth::minimax_logout(),
-        (other, _) => anyhow::bail!("unknown provider '{other}' (codex|kimi|grok|minimax)"),
+        ("custom", AuthAction::Login) => auth::custom_login(),
+        ("custom", AuthAction::Device) => {
+            anyhow::bail!(
+                "custom uses a static key (or none at all) — use `llmtrim sub auth custom login`"
+            )
+        }
+        ("custom", AuthAction::Status { .. }) => auth::custom_status(),
+        ("custom", AuthAction::Logout) => auth::custom_logout(),
+        (other, _) => anyhow::bail!("unknown provider '{other}' (codex|kimi|grok|minimax|custom)"),
     }
 }
 
@@ -1207,8 +1215,9 @@ fn run_agents(action: AgentsCmd) -> Result<()> {
 fn run_sub(action: SubCmd) -> Result<()> {
     use llmtrim::reroute::{SubProvider, Tier, default_codex_tier_model};
     let parse = |p: &str| {
-        SubProvider::parse(p)
-            .ok_or_else(|| anyhow::anyhow!("unknown provider '{p}' (codex|kimi|grok|minimax)"))
+        SubProvider::parse(p).ok_or_else(|| {
+            anyhow::anyhow!("unknown provider '{p}' (codex|kimi|grok|minimax|custom)")
+        })
     };
     match action {
         SubCmd::Setup { provider } => {
@@ -1266,6 +1275,10 @@ fn run_sub(action: SubCmd) -> Result<()> {
                         }
                         // Kimi and MiniMax are single-model: no tier map to seed.
                         SubProvider::Kimi | SubProvider::Minimax => {}
+                        // Custom has no built-in preset; the config reader already filled every
+                        // tier from `sub.custom.model`, so seeding here would overwrite the
+                        // user's own mapping with a copy of itself.
+                        SubProvider::Custom => {}
                         // SubProvider is non_exhaustive for semver; new backends need a map here.
                         _ => {}
                     }
@@ -1457,6 +1470,7 @@ fn run_sub(action: SubCmd) -> Result<()> {
                         "kimi": llmtrim::reroute::auth::auth_status_json(SubProvider::Kimi),
                         "grok": llmtrim::reroute::auth::auth_status_json(SubProvider::Grok),
                         "minimax": llmtrim::reroute::auth::auth_status_json(SubProvider::Minimax),
+                        "custom": llmtrim::reroute::auth::auth_status_json(SubProvider::Custom),
                     },
                 });
                 println!("{}", serde_json::to_string_pretty(&out)?);
@@ -1526,6 +1540,50 @@ fn run_sub(action: SubCmd) -> Result<()> {
                         }
                         SubProvider::Minimax => {
                             println!("  all tiers -> {}", llmtrim::reroute::MINIMAX_MODEL);
+                        }
+                        SubProvider::Custom => {
+                            match llmtrim::reroute::custom::configured() {
+                                Some(e) => {
+                                    println!(
+                                        "  endpoint -> {}://{}{} ({})",
+                                        e.scheme,
+                                        e.authority,
+                                        e.path,
+                                        e.format.as_str()
+                                    );
+                                }
+                                // `configured()` is only populated inside the daemon, so the CLI
+                                // reads the same config the daemon validates and reports what it
+                                // would resolve to.
+                                None => match llmtrim::reroute::custom::endpoint(
+                                    llmtrim_core::config::RuntimeConfig::get()
+                                        .sub_custom
+                                        .as_ref(),
+                                    None,
+                                    |_| false,
+                                ) {
+                                    Ok(e) => println!(
+                                        "  endpoint -> {}://{}{} ({})",
+                                        e.scheme,
+                                        e.authority,
+                                        e.path,
+                                        e.format.as_str()
+                                    ),
+                                    Err(err) => println!("  endpoint -> NOT USABLE: {err}"),
+                                },
+                            }
+                            for t in Tier::ALL {
+                                if let Some(model) = cfg.sub_tiers.get(t.as_str()) {
+                                    println!("  {:<7} -> {model}", t.as_str());
+                                }
+                            }
+                            // Free-form model→model overrides, same as the Codex arm.
+                            let tier_keys: [&str; 4] = Tier::ALL.map(|t| t.as_str());
+                            for (from, to) in &cfg.sub_tiers {
+                                if !tier_keys.contains(&from.as_str()) {
+                                    println!("  {from} -> {to}");
+                                }
+                            }
                         }
                         _ => println!("  (unknown provider)"),
                     }

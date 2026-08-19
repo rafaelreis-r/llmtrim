@@ -580,6 +580,7 @@ fn reroute_real_window(
         "kimi" => SubProvider::Kimi,
         "grok" => SubProvider::Grok,
         "minimax" => SubProvider::Minimax,
+        "custom" => SubProvider::Custom,
         _ => return None,
     };
     upstream_window(&crate::reroute::resolve_model(sp, incoming_model_id, tiers))

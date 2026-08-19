@@ -66,7 +66,7 @@ fn valid(value: &str) -> bool {
         && !value.contains("..")
 }
 fn valid_provider(value: &str) -> bool {
-    matches!(value, "codex" | "kimi" | "grok" | "minimax")
+    matches!(value, "codex" | "kimi" | "grok" | "minimax" | "custom")
 }
 
 pub fn registry_path() -> Result<PathBuf> {
@@ -316,7 +316,7 @@ pub fn set(session: &str, enabled: bool, provider: Option<&str>) -> Result<()> {
             .map(str::to_owned)
             .or_else(|| w.last_provider.clone())
             .context(
-                "no configured subscription provider; run llmtrim sub on codex, kimi, grok, or minimax first",
+                "no configured subscription provider; run llmtrim sub on codex, kimi, grok, minimax, or custom first",
             )?;
         if !valid_provider(&p) {
             bail!("unsupported subscription provider");
@@ -402,7 +402,7 @@ pub fn command_markdown(exe: &str) -> String {
         "---\n\
          description: Toggle llmtrim subscription rerouting for this Claude Code window only.\n\
          disable-model-invocation: true\n\
-         argument-hint: \"on [codex|kimi|grok|minimax]|off|status\"\n\
+         argument-hint: \"on [codex|kimi|grok|minimax|custom]|off|status\"\n\
          allowed-tools: {allow}\n\
          ---\n\
          \n\
@@ -1074,7 +1074,7 @@ mod tests {
         );
         assert!(!text.contains("LLMTRIM_CLAUDE_WINDOW_TOKEN"));
         assert!(
-            text.contains("on [codex|kimi|grok|minimax]"),
+            text.contains("on [codex|kimi|grok|minimax|custom]"),
             "argument-hint should list providers: {text}"
         );
         assert!(
@@ -1170,8 +1170,11 @@ mod tests {
         assert!(valid_provider("codex"));
         assert!(valid_provider("kimi"));
         assert!(valid_provider("grok"));
+        assert!(valid_provider("minimax"));
+        assert!(valid_provider("custom"));
         assert!(!valid_provider("anthropic"));
         assert!(!valid_provider("openai"));
+        assert!(!valid_provider("cursor"));
     }
 
     #[test]
