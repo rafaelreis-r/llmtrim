@@ -936,6 +936,27 @@ mod imp {
         Some(ms)
     }
 
+    /// How long to wait before the next Anthropic attempt, given the 0-based number of the attempt
+    /// that just failed and the failure it produced. `None` means stop retrying and let the
+    /// fallback chain take the turn: the attempt budget is spent, the status is not transient, or
+    /// the reset hint is a real usage limit sitting past [`REROUTE_RETRY_CAP_MS`].
+    ///
+    /// A 2xx reaches here only when [`is_sub_fallback_body`] found an error frame in it, which is
+    /// how an overloaded upstream reports a failed turn inside HTTP 200, so it retries like a 529.
+    /// Re-fetched replies arrive without provider headers, so the only reset hint is the body's.
+    /// The first wait (before re-fetch 0) already took the base backoff, so this continues the
+    /// exponential from the next level instead of repeating it.
+    fn anthropic_retry_wait_ms(attempt: u32, status: u16, body: &[u8]) -> Option<u64> {
+        if attempt.saturating_add(1) >= REROUTE_RETRY_MAX {
+            return None;
+        }
+        if !(200..300).contains(&status) && !reroute_should_retry(status) {
+            return None;
+        }
+        let hint = reroute_retry_after_secs(None, None, body);
+        reroute_backoff_ms(attempt + 1, hint)
+    }
+
     /// Extract a rate-limit reset hint (seconds) from an upstream response: the standard
     /// `Retry-After`, a Codex `x-codex-primary-reset-after-seconds` header, or the JSON body's
     /// `error.resets_in_seconds`. `None` when the response carries no usable hint.
@@ -3816,14 +3837,17 @@ mod imp {
             }
         }
 
-        /// One bounded retry of the turn against Anthropic before the chain takes over. A 503 or a
-        /// short 429 is usually a blip, and a blip should not move a turn (and its spend) to a
-        /// different provider. Returns the `Pending` back when no retry was possible or the retry
-        /// failed, so the caller falls through to the chain. `Pending` is boxed on `Err` because
-        /// clippy 1.98's `result_large_err` rejects it on the stack (~816 bytes). The retry sends
-        /// the *original* (uncompressed) request — the compressed body isn't retained past the
-        /// forward — so the row is recorded honestly as a no-savings turn.
-        async fn retry_anthropic_once(
+        /// Bounded, patient retry of the turn against Anthropic before the chain takes over. A 503
+        /// or a short 429 is usually a blip, and a blip should not move a turn (and its spend) to a
+        /// different provider, so the turn is re-sent up to [`REROUTE_RETRY_MAX`] times with
+        /// [`anthropic_retry_wait_ms`] deciding each wait (each one at most
+        /// [`REROUTE_RETRY_CAP_MS`]). Returns the `Pending` back when no retry was possible, the
+        /// budget ran out, or a reset hint showed a real usage limit, so the caller falls through
+        /// to the chain. `Pending` is boxed on `Err` because clippy 1.98's `result_large_err`
+        /// rejects it on the stack (~816 bytes). The retries send the *original* (uncompressed)
+        /// request — the compressed body isn't retained past the forward — so the row is recorded
+        /// honestly as a no-savings turn.
+        async fn retry_anthropic(
             &self,
             mut pending: Pending,
             retry_after_secs: Option<u64>,
@@ -3833,30 +3857,39 @@ mod imp {
             };
             // A reset hint beyond the backoff cap (a usage limit hours away) means "don't wait" —
             // go straight to the chain, which is the whole point of fallback mode.
-            let Some(wait_ms) = reroute_backoff_ms(0, retry_after_secs) else {
+            let Some(mut wait_ms) = reroute_backoff_ms(0, retry_after_secs) else {
                 return Err(Box::new(pending));
             };
-            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
-            let proxy = self.upstream_proxy.clone();
-            let fetched =
-                tokio::task::spawn_blocking(move || fetch_original(&original, proxy.as_deref()))
-                    .await;
-            let Ok(Some((status, content_type, body))) = fetched else {
-                return Err(Box::new(pending));
-            };
-            if !(200..300).contains(&status) || is_sub_fallback_body(&body) {
-                return Err(Box::new(pending));
+            let mut attempt = 0u32;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                let proxy = self.upstream_proxy.clone();
+                let original = original.clone();
+                let fetched = tokio::task::spawn_blocking(move || {
+                    fetch_original(&original, proxy.as_deref())
+                })
+                .await;
+                let Ok(Some((status, content_type, body))) = fetched else {
+                    return Err(Box::new(pending));
+                };
+                if (200..300).contains(&status) && !is_sub_fallback_body(&body) {
+                    pending.input_after = pending.input_before;
+                    pending.output_shaped = false;
+                    note_session_accepted(&pending);
+                    let _finalize = Finalize::new(
+                        Arc::new(Mutex::new(body.clone())),
+                        Some(pending),
+                        self.ledger.clone(),
+                        self.breakdown_ledger.clone(),
+                    );
+                    return Ok(buffered_response(status, content_type, body));
+                }
+                let Some(next_wait_ms) = anthropic_retry_wait_ms(attempt, status, &body) else {
+                    return Err(Box::new(pending));
+                };
+                wait_ms = next_wait_ms;
+                attempt += 1;
             }
-            pending.input_after = pending.input_before;
-            pending.output_shaped = false;
-            note_session_accepted(&pending);
-            let _finalize = Finalize::new(
-                Arc::new(Mutex::new(body.clone())),
-                Some(pending),
-                self.ledger.clone(),
-                self.breakdown_ledger.clone(),
-            );
-            Ok(buffered_response(status, content_type, body))
         }
 
         /// Retry the remaining always-subscription compact candidates. Each attempt starts from
@@ -4134,8 +4167,8 @@ mod imp {
                 return self.reroute_response(res, pending, info).await;
             }
             // Fallback reroute: Anthropic could not serve the turn. On a *transient* status
-            // (429/5xx) Anthropic gets one bounded retry first — a blip should not hand the turn,
-            // and its spend, to another provider — and only then does the chain take over.
+            // (429/5xx) Anthropic gets a few bounded retries first — a blip should not hand the
+            // turn, and its spend, to another provider — and only then does the chain take over.
             if let Some(fb) = pending.fallback.clone()
                 && is_sub_fallback_status(res.status().as_u16())
             {
@@ -4149,7 +4182,7 @@ mod imp {
                 let mut pending = pending;
                 if reroute_should_retry(status) {
                     let hint = reroute_retry_after_from_headers(&parts.headers, &bytes);
-                    match self.retry_anthropic_once(pending, hint).await {
+                    match self.retry_anthropic(pending, hint).await {
                         Ok(response) => return response,
                         Err(returned) => pending = *returned,
                     }
@@ -6169,6 +6202,42 @@ mod imp {
             // A short reset hint is honored; a multi-hour one exceeds the budget -> stop retrying.
             assert_eq!(reroute_backoff_ms(0, Some(3)), Some(3_000));
             assert_eq!(reroute_backoff_ms(0, Some(6_922)), None);
+        }
+
+        #[test]
+        fn anthropic_retry_backs_off_until_the_budget_runs_out() {
+            let overloaded = br#"{"type":"error","error":{"type":"overloaded_error"}}"#;
+            assert_eq!(
+                anthropic_retry_wait_ms(0, 529, overloaded),
+                Some(REROUTE_RETRY_BASE_MS * 2)
+            );
+            assert_eq!(
+                anthropic_retry_wait_ms(1, 529, overloaded),
+                Some(REROUTE_RETRY_BASE_MS * 4)
+            );
+            assert_eq!(
+                anthropic_retry_wait_ms(REROUTE_RETRY_MAX - 1, 529, overloaded),
+                None
+            );
+        }
+
+        #[test]
+        fn anthropic_retry_stops_on_a_usage_limit_and_waits_out_a_short_one() {
+            let session_limit = br#"{"error":{"resets_in_seconds":6922}}"#;
+            assert_eq!(anthropic_retry_wait_ms(0, 429, session_limit), None);
+            let blip = br#"{"error":{"resets_in_seconds":5}}"#;
+            assert_eq!(anthropic_retry_wait_ms(0, 429, blip), Some(5_000));
+        }
+
+        #[test]
+        fn anthropic_retry_skips_permanent_failures_and_covers_error_bodies() {
+            assert_eq!(anthropic_retry_wait_ms(0, 400, b"bad request"), None);
+            // An overloaded upstream can report the failure inside an HTTP 200 body.
+            let error_frame = br#"data: {"type":"error","error":{"type":"overloaded_error"}}"#;
+            assert_eq!(
+                anthropic_retry_wait_ms(0, 200, error_frame),
+                Some(REROUTE_RETRY_BASE_MS * 2)
+            );
         }
 
         #[test]
